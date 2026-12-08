@@ -1,0 +1,418 @@
+/**
+ * ページ側の更新処理。iOS の PWA などが抱え込むキャッシュを、明示的な手順で最新ビルドへ切り替える。
+ *
+ * - ビルドごとに version.json のビルド識別子 (ビルド時刻) が変わる。同じ識別子が JS へ
+ *   __BUILD_STAMP__ として焼き込まれているので、「いま実際に動いているビルド」と
+ *   サーバー上のビルドを直接比べられる (localStorage に版を覚えておく方式は、キャッシュが
+ *   割れないまま「最新」と判定してしまうので使わない)
+ * - 差があれば、新しいアプリシェルを Cache Storage へ先に揃えてから入口の index.html を
+ *   差し替え、リロードする。SW は解除しない (下記)
+ * - SW に制御されていないページは、ただリロードすればネットワークから最新が届く
+ * - それでも古いままなら、最終手段 (SW 解除 + アプリシェル削除) に一度だけ落とす
+ * - オフライン・取得失敗時は何もしない (手元のキャッシュのまま動き続ける)
+ *
+ * 通常の更新で SW を解除しない理由:
+ * - Chrome では SW の登録がオリジン単位で、PWA と通常のタブが同じ SW を共有する。
+ *   タブの自動更新で解除すると、PWA は次の起動まで SW を失い、オフラインで起動できなくなる
+ * - Safari 以外の WebKit は、最後の SW 登録が消えると Cache Storage を丸ごと消す
+ * - SW で Web Push を受けるアプリは、解除すると購読が消える
+ */
+import { messages as defaultMessages } from './messages.js';
+import { attemptKey, formatVersionLabel, isEntryPath, isHashedPath, isKeepAssetPath, isShellPath, nextStage, normalizeCacheManifest, parseRecentAttempt, UPDATE_QUERY_PARAM, } from './shared.js';
+const FETCH_TIMEOUT_MS = 5000;
+/** アプリシェルの取り直しの同時実行数 */
+const SHELL_FETCH_CONCURRENCY = 6;
+/** ホーム画面から起動しているか。`?pwa` を付けると通常のタブでも PWA 扱いにできる (動作確認用) */
+export const isPwaMode = () => window.matchMedia('(display-mode: standalone)').matches ||
+    navigator.standalone === true ||
+    new URLSearchParams(window.location.search).has('pwa');
+/** index.html が読み込む assetsDir 以下のファイルを、マニフェストのパス形式で返す */
+export function listReferencedAssetPaths(html, base, assetsDir = 'assets') {
+    const origin = 'https://app.invalid';
+    const baseUrl = new URL(base, origin);
+    const assetsPrefix = `${baseUrl.pathname}${assetsDir}/`;
+    const paths = [];
+    for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+        try {
+            const url = new URL(match[1], baseUrl);
+            if (url.origin === origin && url.pathname.startsWith(assetsPrefix)) {
+                paths.push(url.pathname.slice(baseUrl.pathname.length));
+            }
+        }
+        catch {
+            // URL として読めない属性は無視する
+        }
+    }
+    return paths;
+}
+const normalizeBase = (base) => {
+    if (!base)
+        return '/';
+    const withLeading = base.startsWith('/') ? base : `/${base}`;
+    return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
+};
+export function createAppUpdater(options) {
+    const base = normalizeBase(options.base);
+    const key = attemptKey(options.appId);
+    const isPwa = (options.isPwa ?? isPwaMode)();
+    const resetUnregisters = options.resetUnregisters ?? true;
+    const registerMode = options.registerServiceWorker ?? 'pwa';
+    const shouldRegister = registerMode === 'always' || (registerMode === 'pwa' && isPwa);
+    const autoApply = !isPwa || options.pwaPolicy === 'auto';
+    const toUrl = (path) => new URL(`${base}${path}`, window.location.origin).toString();
+    const toPath = (url) => {
+        const { pathname } = new URL(url);
+        return pathname.startsWith(base) ? pathname.slice(base.length) : null;
+    };
+    // --- 状態 ---------------------------------------------------------------
+    let state = {
+        latest: null,
+        checked: false,
+        available: false,
+        checking: false,
+        applying: false,
+        note: '',
+    };
+    const listeners = new Set();
+    const setState = (patch) => {
+        state = { ...state, ...patch };
+        for (const l of listeners)
+            l();
+    };
+    // --- 保存 ---------------------------------------------------------------
+    const readAttempt = (version) => {
+        try {
+            return parseRecentAttempt(localStorage.getItem(key), version, Date.now());
+        }
+        catch {
+            return null;
+        }
+    };
+    const recordAttempt = (version, stage) => {
+        try {
+            localStorage.setItem(key, JSON.stringify({ version, stage, at: Date.now() }));
+        }
+        catch {
+            // 保存できなくても更新は続ける
+        }
+    };
+    const clearAttempt = () => {
+        try {
+            localStorage.removeItem(key);
+        }
+        catch {
+            // 消せなくても困らない
+        }
+    };
+    // --- 取得 ---------------------------------------------------------------
+    const fetchJson = async (path) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+        try {
+            const res = await fetch(`${toUrl(path)}?t=${Date.now()}`, { cache: 'no-store', signal: controller.signal });
+            return res.ok ? await res.json() : null;
+        }
+        catch {
+            return null;
+        }
+        finally {
+            clearTimeout(timer);
+        }
+    };
+    const fetchServerVersionInfo = async () => {
+        if (!navigator.onLine)
+            return null;
+        const data = (await fetchJson('version.json'));
+        if (!data || typeof data !== 'object' || data.version === undefined)
+            return null;
+        return {
+            version: String(data.version),
+            appVersion: typeof data.appVersion === 'string' && data.appVersion ? data.appVersion : null,
+        };
+    };
+    /** ネットワークから取り直す。SW のキャッシュを通さず、リダイレクト情報も落とす */
+    const fetchFresh = async (path, version) => {
+        const url = new URL(toUrl(path));
+        url.searchParams.set(UPDATE_QUERY_PARAM, version);
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok)
+            throw new Error(`HTTP ${res.status}: ${path}`);
+        // 存在しないファイルにも index.html を 200 で返すサーバー (Pages の SPA 扱いなど) で、
+        // 取り違えたものを保存しないよう、入口以外で HTML が返ってきたら失敗にする
+        // (アプリシェルに入口以外の .html は置けない)
+        const isHtml = (res.headers.get('Content-Type') ?? '').includes('text/html');
+        if (isEntryPath(path) !== isHtml)
+            throw new Error(`想定外の Content-Type: ${path}`);
+        // リダイレクトを経由したレスポンスはナビゲーションに返せない (iOS が起動を拒否する) ので包み直す
+        return new Response(await res.blob(), { status: res.status, statusText: res.statusText, headers: res.headers });
+    };
+    // --- SW とキャッシュ ----------------------------------------------------
+    const registerSw = () => {
+        if (options.dev || !('serviceWorker' in navigator))
+            return;
+        navigator.serviceWorker.register(toUrl('sw.js'), { updateViaCache: 'none' }).catch(() => {
+            // 登録に失敗してもアプリ本体は普通に動く
+        });
+    };
+    const unregisterSw = async () => {
+        if (!('serviceWorker' in navigator))
+            return;
+        try {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            const scope = toUrl('');
+            await Promise.all(regs.filter((r) => r.scope === scope).map((r) => r.unregister()));
+        }
+        catch {
+            // 解除に失敗しても続ける
+        }
+    };
+    const otherCacheNames = async () => {
+        const prefixes = options.deleteCaches ?? [];
+        if (prefixes.length === 0)
+            return [];
+        return (await caches.keys()).filter((name) => name !== options.cacheName && prefixes.some((p) => name.startsWith(p)));
+    };
+    /** アプリシェル (入口を含む) を消す。残すファイル (keepAssets) は残す */
+    const deleteShellEntries = async () => {
+        if (!('caches' in window))
+            return;
+        try {
+            if (!options.keepAssets) {
+                await caches.delete(options.cacheName);
+                return;
+            }
+            const cache = await caches.open(options.cacheName);
+            const requests = await cache.keys();
+            await Promise.all(requests
+                .filter((r) => {
+                const path = toPath(r.url);
+                return path === null || !isKeepAssetPath(path, options) || new URL(r.url).search !== '';
+            })
+                .map((r) => cache.delete(r)));
+        }
+        catch {
+            // 消せなくても続ける
+        }
+    };
+    const clearCaches = async () => {
+        if (resetUnregisters)
+            await unregisterSw();
+        if ('caches' in window) {
+            try {
+                await caches.delete(options.cacheName);
+                await Promise.all((await otherCacheNames()).map((name) => caches.delete(name)));
+            }
+            catch {
+                // 消せなくても続ける
+            }
+        }
+        // 解除したままだとオフラインで起動できなくなるので、その場で登録し直す
+        if (shouldRegister)
+            registerSw();
+    };
+    const hasServiceWorkerOrCaches = async () => {
+        try {
+            if ('serviceWorker' in navigator && (await navigator.serviceWorker.getRegistrations()).length > 0)
+                return true;
+            if (!('caches' in window))
+                return false;
+            return (await caches.has(options.cacheName)) || (await otherCacheNames()).length > 0;
+        }
+        catch {
+            return false;
+        }
+    };
+    /**
+     * SW を解除せずに、Cache Storage のアプリシェルを指定バージョンへ入れ替える。
+     * 1. 新しいシェルをすべてネットワークから取る (キャッシュはまだ触らない)
+     * 2. index.html が参照するファイルがマニフェストに載っていることを確かめる
+     * 3. ファイル → index.html の順で保存する (起動の入口は最後)
+     * 4. 新しいマニフェストに無い古いシェルと、クエリ付きのエントリを消す
+     * 途中で失敗したら何も変えずに false を返す (古いバージョンのまま動き続ける)。
+     */
+    const swapAppShell = async (version) => {
+        if (!('caches' in window))
+            return false;
+        let cache = null;
+        try {
+            const manifest = normalizeCacheManifest(await fetchJson('cache-manifest.json'));
+            // デプロイの途中など、マニフェストが目当てのバージョンと違うなら見送る
+            if (!manifest || manifest.version !== version)
+                return false;
+            cache = await caches.open(options.cacheName);
+            const cachedPaths = new Set((await cache.keys()).map((r) => toPath(r.url)));
+            const shellPaths = manifest.files.map((f) => f.path).filter((p) => isShellPath(p, options));
+            const pathsToFetch = shellPaths.filter((p) => !isHashedPath(p, options) || !cachedPaths.has(p));
+            const entry = await fetchFresh('', version);
+            const shellSet = new Set(shellPaths);
+            const referenced = listReferencedAssetPaths(await entry.clone().text(), base, options.assetsDir);
+            // index.html とマニフェストが別のデプロイのもの
+            if (referenced.some((p) => !shellSet.has(p)))
+                return false;
+            const fetched = new Map();
+            const queue = [...pathsToFetch];
+            const worker = async () => {
+                for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
+                    fetched.set(path, await fetchFresh(path, version));
+                }
+            };
+            await Promise.all(Array.from({ length: SHELL_FETCH_CONCURRENCY }, worker));
+            for (const [path, response] of fetched)
+                await cache.put(toUrl(path), response);
+            // PWA の起動はスコープへのナビゲーションなので両方のキーで持つ
+            await cache.put(toUrl('index.html'), entry.clone());
+            await cache.put(toUrl(''), entry);
+            const keep = new Set(['', 'index.html', ...shellPaths]);
+            const requests = await cache.keys();
+            await Promise.all(requests
+                .filter((r) => {
+                const path = toPath(r.url);
+                if (path === null)
+                    return true;
+                const { search, searchParams } = new URL(r.url);
+                if (searchParams.has(UPDATE_QUERY_PARAM))
+                    return true;
+                if (isKeepAssetPath(path, options))
+                    return false;
+                // クエリ付きの入口 ("/?pwa" など。旧 SW が別キーで保存した) は古い版のまま残るので消す
+                return !keep.has(path) || search !== '';
+            })
+                .map((r) => cache.delete(r)));
+            return true;
+        }
+        catch {
+            try {
+                const c = cache ?? (await caches.open(options.cacheName));
+                const requests = await c.keys();
+                await Promise.all(requests.filter((r) => new URL(r.url).searchParams.has(UPDATE_QUERY_PARAM)).map((r) => c.delete(r)));
+            }
+            catch {
+                // 掃除できなくても次回の更新で消える
+            }
+            return false;
+        }
+    };
+    const applyUpdateToVersion = async (version) => {
+        const controlled = 'serviceWorker' in navigator && navigator.serviceWorker.controller !== null;
+        const stage = nextStage(readAttempt(version), controlled);
+        if (stage === null)
+            return 'skipped';
+        if (stage === 'reset') {
+            recordAttempt(version, 'reset');
+            if (resetUnregisters)
+                await unregisterSw();
+            await deleteShellEntries();
+        }
+        else if (stage === 'swap') {
+            if (!(await swapAppShell(version)))
+                return 'failed';
+            recordAttempt(version, 'swap');
+        }
+        else {
+            // キャッシュから配信されていないので、読み直せば新しいものが届く
+            recordAttempt(version, 'reload');
+        }
+        window.location.reload();
+        return 'reloading';
+    };
+    // --- 公開する操作 -------------------------------------------------------
+    const check = async ({ showResult = false } = {}) => {
+        if (state.checking)
+            return;
+        setState({ checking: true, note: showResult ? defaultMessages.checking : state.note });
+        const info = await fetchServerVersionInfo();
+        // 開発サーバーの version.json はプレースホルダーなので常に「最新」とする
+        const available = info !== null && !options.dev && info.version !== options.buildStamp;
+        // 入れ替えが反映されて最新で動いているなら、試行の記録はもう要らない
+        if (info?.version === options.buildStamp)
+            clearAttempt();
+        let note = '';
+        if (available)
+            note = defaultMessages.available;
+        else if (showResult)
+            note = info ? defaultMessages.upToDate : defaultMessages.checkFailed;
+        setState({ latest: info, checked: true, available, checking: false, note });
+    };
+    const apply = async () => {
+        if (state.applying)
+            return 'skipped';
+        setState({ applying: true, note: defaultMessages.applying });
+        const info = await fetchServerVersionInfo();
+        let result;
+        if (!info) {
+            result = 'failed';
+        }
+        else if (info.version === options.buildStamp) {
+            clearAttempt();
+            result = 'skipped';
+        }
+        else {
+            result = await applyUpdateToVersion(info.version);
+        }
+        if (result === 'reloading')
+            return result;
+        const latest = info?.version === options.buildStamp;
+        setState({
+            applying: false,
+            latest: info ?? state.latest,
+            available: info ? !latest : state.available,
+            note: result === 'failed' ? defaultMessages.applyFailed : latest ? defaultMessages.upToDate : defaultMessages.applyStuck,
+        });
+        return result;
+    };
+    /** 黙って適用する (通常のタブ、または pwaPolicy: "auto")。適用できないときは確認だけ */
+    const applyPending = async () => {
+        if (options.dev)
+            return;
+        const info = await fetchServerVersionInfo();
+        if (!info)
+            return;
+        const available = info.version !== options.buildStamp;
+        setState({ latest: info, checked: true, available, note: available ? defaultMessages.available : '' });
+        if (!available) {
+            clearAttempt();
+            return;
+        }
+        if (options.canApplyNow && !options.canApplyNow())
+            return;
+        await applyUpdateToVersion(info.version);
+    };
+    let started = false;
+    const start = () => {
+        if (started)
+            return;
+        started = true;
+        if (shouldRegister)
+            registerSw();
+        const run = () => (autoApply ? applyPending() : check());
+        void run();
+        const after = options.recheckOnVisibleAfterMs;
+        if (after !== null && after !== undefined) {
+            let hiddenAt = 0;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden') {
+                    hiddenAt = Date.now();
+                }
+                else if (hiddenAt && Date.now() - hiddenAt >= after) {
+                    hiddenAt = 0;
+                    void run();
+                }
+            });
+        }
+    };
+    return {
+        start,
+        check,
+        apply,
+        clearCaches,
+        hasServiceWorkerOrCaches,
+        getState: () => state,
+        subscribe: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        },
+        isPwa,
+        runningVersionLabel: formatVersionLabel(options.appVersion, options.buildStamp),
+        messages: defaultMessages,
+    };
+}
