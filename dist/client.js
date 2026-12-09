@@ -206,9 +206,19 @@ export function createAppUpdater(options) {
                 // 消せなくても続ける
             }
         }
+        if (!shouldRegister)
+            return;
         // 解除したままだとオフラインで起動できなくなるので、その場で登録し直す
-        if (shouldRegister)
-            registerSw();
+        registerSw();
+        // 解除してすぐ登録し直すと、ブラウザは解除しかけの登録を戻すだけで SW の install
+        // (入口とアプリシェルの先読み) が走らず、キャッシュは空のままになる。そのまま閉じると
+        // 次のオフライン起動で入口が無く開けないので、ここで入口とアプリシェルを保存し直す
+        // (サーバー上の版で揃える。新しい版が出ていれば、次の起動からそれになる)
+        if (options.dev)
+            return;
+        const info = await fetchServerVersionInfo();
+        if (info)
+            await swapAppShell(info.version);
     };
     const hasServiceWorkerOrCaches = async () => {
         try {

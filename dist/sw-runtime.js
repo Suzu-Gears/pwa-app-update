@@ -106,7 +106,10 @@
       const isRange = kind === "keep" && config.keepAssets?.rangeRequests === true && request.headers.has("range");
       const response = isRange ? await fetch(request.url, { credentials: "same-origin" }) : await fetch(request);
       const storable = response.status === 200 && kind === "entry" === isHtmlResponse(response);
-      if (storable) void putInCache(cache, isRange ? request.url : key, response.clone());
+      if (storable) {
+        const saving = putInCache(cache, isRange ? request.url : key, response.clone());
+        if (request.destination === "") await saving;
+      }
       return response;
     } catch (error) {
       if (kind === "entry") {

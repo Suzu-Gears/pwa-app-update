@@ -1,6 +1,6 @@
 {
   "name": "pwa-app-update",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "PWA のアプリシェルを明示的に更新する仕組み (Vite プラグイン + Service Worker の部品 + ページ側の更新処理)",
   "license": "MIT",
   "type": "module",

@@ -141,7 +141,13 @@ const respond = async (request: Request, kind: Kind): Promise<Response> => {
     // 存在しないファイルにも index.html を 200 で返すサーバーがあるので、入口以外で HTML が返ったら保存しない。
     // サーバー停止中の 502 なども保存しない
     const storable = response.status === 200 && (kind === 'entry') === isHtmlResponse(response);
-    if (storable) void putInCache(cache, isRange ? request.url : key, response.clone());
+    if (storable) {
+      const saving = putInCache(cache, isRange ? request.url : key, response.clone());
+      // ページの fetch() (「すべてダウンロード」など) は、受け取ってすぐキャッシュを数え直すことがある。
+      // 保存を終えてから応答し、直後に 1 件足りなく見えないようにする。
+      // <img> や <audio>、スクリプトなどの読み込み (destination が空でない) は待たせない
+      if (request.destination === '') await saving;
+    }
     return response;
   } catch (error) {
     // オフラインでの画面遷移 (起動・リロード) は入口のキャッシュで受ける

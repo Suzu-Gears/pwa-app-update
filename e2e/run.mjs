@@ -176,6 +176,30 @@ async function scenario(browserName, name, mode) {
     check(await waitStamp('v4'), '7. 失敗したら v4 のまま');
     info = await swInfo();
     check(!info.keys.some((k) => k.includes('?')), '7. 失敗しても取り直しのエントリが残らない', info.keys);
+
+    // 8. 「キャッシュを削除」の直後にオフラインで起動しても開ける (入口とアプリシェルをその場で保存し直す)
+    server.set({ dir: dir('v4'), manifestDir: '' });
+    await page.evaluate(() => window.fixture.updater.clearCaches());
+    info = await swInfo();
+    check(info.regs === 1, '8. 削除後も SW が登録されている', info);
+    check(info.keys.includes(base) && info.keys.includes(`${base}index.html`), '8. 削除後に入口を保存し直す', info.keys);
+    check(shellAssets('v4').every((a) => info.keys.includes(a)), '8. 削除後にアプリシェルを保存し直す', info.keys);
+    if (config.keepAssets) {
+      // 「すべてダウンロード」と同じく SW 経由で取ったら、応答の時点で保存が終わっている
+      const saved = await page.evaluate(
+        async ([u, cacheName]) => {
+          const res = await fetch(u);
+          const cache = await caches.open(cacheName);
+          return res.ok && (await cache.match(u)) !== undefined;
+        },
+        [url('media/clip.bin'), config.cacheName],
+      );
+      check(saved, '8. SW 経由で取ったファイルは応答の時点で保存済み', saved);
+    }
+    await context.setOffline(true);
+    await page.reload().catch(() => {});
+    check(await waitStamp('v4'), '8. 削除直後にオフラインで v4 が起動');
+    await context.setOffline(false);
   } catch (error) {
     failures.push(`${label}: 例外 ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`);
   } finally {

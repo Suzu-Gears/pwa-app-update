@@ -92,7 +92,7 @@ appUpdater.start(); // 起動時に 1 回
 |---|---|
 | `check({ showResult })` | 更新があるかを調べる (適用はしない) |
 | `apply()` | 「更新を適用」。`'reloading' \| 'failed' \| 'skipped'` を返す |
-| `clearCaches()` | 「キャッシュを削除」 |
+| `clearCaches()` | 「キャッシュを削除」。SW を登録する場面では、消したあとに入口とアプリシェルを保存し直す (オフラインで起動できるように) |
 | `hasServiceWorkerOrCaches()` | 通常のタブで「キャッシュを削除」を出すかを決める |
 | `getState()` / `subscribe()` | 状態 (`latest`・`available`・`note` など) |
 | `runningVersionLabel` | 「1.0.0 (2026/09/26 18:02 ビルド)」 |
