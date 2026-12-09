@@ -10,6 +10,7 @@
 
 import {
   type AppUpdateConfig,
+  CLEAR_CACHES_MESSAGE,
   isEntryPath,
   isKeepAssetPath,
   isPassthroughPath,
@@ -74,8 +75,8 @@ const classify = (request: Request): Kind | null => {
   return null;
 };
 
-/** アプリの起動に必要なファイルを先読みする */
-const precacheAppShell = async () => {
+/** アプリの起動に必要なファイルを先読みする。入口が保存されていれば真 */
+const precacheAppShell = async (): Promise<boolean> => {
   const cache = await caches.open(CACHE_NAME);
   try {
     // すでに入口があるなら上書きしない。sw.js 自体が更新されてインストールし直されたときに、
@@ -92,7 +93,7 @@ const precacheAppShell = async () => {
   } catch {
     // 取れなくても登録自体は続ける (ランタイムキャッシュで補う)
   }
-  try {
+  const precacheShell = async () => {
     const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: 'no-store' });
     if (!res.ok) return;
     const manifest = normalizeCacheManifest(await res.json());
@@ -113,9 +114,13 @@ const precacheAppShell = async () => {
           }
         }),
     );
+  };
+  try {
+    await precacheShell();
   } catch {
     // マニフェストが無い環境でも登録自体は続ける
   }
+  return (await cache.match(scope())) !== undefined;
 };
 
 const putInCache = async (cache: Cache, key: Request | string, response: Response) => {
@@ -181,6 +186,29 @@ self.addEventListener('activate', (event) => {
         );
       }
       await self.clients.claim();
+    })(),
+  );
+});
+
+// 「キャッシュを削除」(ページの clearCaches())。ページ側で消すと、WebKit では動いている SW が
+// 消す前の中身を見続ける (消したファイルを配信し続けて保存し直さない、作り直したキャッシュが見えない)。
+// SW 自身が消して先読みし直し、終わったら返事をする
+self.addEventListener('message', (event) => {
+  const data = event.data as { type?: unknown } | null;
+  if (data?.type !== CLEAR_CACHES_MESSAGE) return;
+  const port = event.ports[0];
+  port?.postMessage({ type: 'accepted' });
+  event.waitUntil(
+    (async () => {
+      let ok = false;
+      try {
+        // 中身を 1 件ずつ消すと、WebKit ではそのあと同じ URL を保存しても見えないことがあるので、まるごと消して作り直す
+        await caches.delete(CACHE_NAME);
+        ok = await precacheAppShell();
+      } catch {
+        // 失敗はページへ返す
+      }
+      port?.postMessage({ type: 'done', ok });
     })(),
   );
 });

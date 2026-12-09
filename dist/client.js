@@ -18,8 +18,12 @@
  * - SW で Web Push を受けるアプリは、解除すると購読が消える
  */
 import { messages as defaultMessages } from './messages.js';
-import { attemptKey, formatVersionLabel, isEntryPath, isHashedPath, isKeepAssetPath, isShellPath, nextStage, normalizeCacheManifest, parseRecentAttempt, UPDATE_QUERY_PARAM, } from './shared.js';
+import { attemptKey, CLEAR_CACHES_MESSAGE, formatVersionLabel, isEntryPath, isHashedPath, isKeepAssetPath, isShellPath, nextStage, normalizeCacheManifest, parseRecentAttempt, UPDATE_QUERY_PARAM, } from './shared.js';
 const FETCH_TIMEOUT_MS = 5000;
+/** 「キャッシュを削除」を SW が受け付けたと返すまでの待ち時間。返さない SW (古い版) ならページ側で消す */
+const CLEAR_ACCEPT_TIMEOUT_MS = 2000;
+/** SW が削除と先読みし直しを終えるまでの待ち時間 */
+const CLEAR_DONE_TIMEOUT_MS = 60000;
 /** アプリシェルの取り直しの同時実行数 */
 const SHELL_FETCH_CONCURRENCY = 6;
 /** ホーム画面から起動しているか。`?pwa` を付けると通常のタブでも PWA 扱いにできる (動作確認用) */
@@ -194,28 +198,78 @@ export function createAppUpdater(options) {
             // 消せなくても続ける
         }
     };
+    /**
+     * 制御している SW に「キャッシュを削除」を頼む。SW が受け付けたら真 (消し終わる、または待ち切れるまで待つ)。
+     * SW が無い・古い版で返事が無いなら偽 (何もしていない)
+     */
+    const clearViaWorker = () => {
+        const worker = 'serviceWorker' in navigator ? navigator.serviceWorker.controller : null;
+        if (!worker)
+            return Promise.resolve(false);
+        return new Promise((resolve) => {
+            const channel = new MessageChannel();
+            let accepted = false;
+            let timer = setTimeout(() => finish(), CLEAR_ACCEPT_TIMEOUT_MS);
+            const finish = () => {
+                clearTimeout(timer);
+                channel.port1.close();
+                resolve(accepted);
+            };
+            channel.port1.onmessage = (event) => {
+                if (event.data?.type === 'accepted') {
+                    accepted = true;
+                    clearTimeout(timer);
+                    timer = setTimeout(() => finish(), CLEAR_DONE_TIMEOUT_MS);
+                }
+                else if (event.data?.type === 'done') {
+                    finish();
+                }
+            };
+            try {
+                worker.postMessage({ type: CLEAR_CACHES_MESSAGE }, [channel.port2]);
+            }
+            catch {
+                finish();
+            }
+        });
+    };
     const clearCaches = async () => {
-        if (resetUnregisters)
+        // SW を使う場面では登録を解除しない。解除してすぐ登録し直しても、Chrome は解除しかけの登録を
+        // 戻すだけで何も変わらず、iOS の Safari は削除予定が取り消されないまま、アプリを閉じた時点で
+        // 登録が消える (次のオフライン起動で開けない)。解除するのは、SW を使わない場面 (通常のタブ) で
+        // 過去の PWA の残骸を掃除するときだけ
+        if (!shouldRegister && resetUnregisters)
             await unregisterSw();
         if ('caches' in window) {
             try {
-                await caches.delete(options.cacheName);
                 await Promise.all((await otherCacheNames()).map((name) => caches.delete(name)));
             }
             catch {
                 // 消せなくても続ける
             }
         }
-        if (!shouldRegister)
+        if (!shouldRegister || options.dev) {
+            if ('caches' in window)
+                await caches.delete(options.cacheName).catch(() => false);
             return;
-        // 解除したままだとオフラインで起動できなくなるので、その場で登録し直す
+        }
+        // 登録がまだ無ければ (初回の起動直後など) 登録する
         registerSw();
-        // 解除してすぐ登録し直すと、ブラウザは解除しかけの登録を戻すだけで SW の install
-        // (入口とアプリシェルの先読み) が走らず、キャッシュは空のままになる。そのまま閉じると
-        // 次のオフライン起動で入口が無く開けないので、ここで入口とアプリシェルを保存し直す
-        // (サーバー上の版で揃える。新しい版が出ていれば、次の起動からそれになる)
-        if (options.dev)
+        // このアプリのキャッシュは、制御している SW に消して入口とアプリシェルを先読みし直してもらう
+        // (ページ側で消すと、WebKit では動いている SW から消したことが見えない)
+        if (await clearViaWorker())
             return;
+        // SW に制御されていない・SW が古い版のときはページ側で消し、入口とアプリシェルを保存し直す
+        // (消したままだと次のオフライン起動で入口が無く開けない。サーバー上の版で揃える)
+        if ('caches' in window) {
+            try {
+                const cache = await caches.open(options.cacheName);
+                await Promise.all((await cache.keys()).map((r) => cache.delete(r)));
+            }
+            catch {
+                // 消せなくても続ける
+            }
+        }
         const info = await fetchServerVersionInfo();
         if (info)
             await swapAppShell(info.version);

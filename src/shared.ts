@@ -39,6 +39,12 @@ export interface AppUpdateConfig {
 /** 更新処理がネットワークから取り直すときに付けるクエリ。SW はこれを素通しする */
 export const UPDATE_QUERY_PARAM = 'app-update';
 
+/**
+ * 「キャッシュを削除」を SW に頼むメッセージ。SW はすぐ { type: 'accepted' } を返し、
+ * キャッシュを空にして入口とアプリシェルを先読みし直してから { type: 'done', ok } を返す
+ */
+export const CLEAR_CACHES_MESSAGE = 'pwa-app-update:clear-caches';
+
 /** 更新判定に使うので、キャッシュもマニフェストへの掲載もしないファイル */
 export const BUILD_INFO_FILES = ['version.json', 'cache-manifest.json', 'sw.js'];
 

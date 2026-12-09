@@ -2,6 +2,7 @@
 (() => {
   // src/shared.ts
   var UPDATE_QUERY_PARAM = "app-update";
+  var CLEAR_CACHES_MESSAGE = "pwa-app-update:clear-caches";
   var BUILD_INFO_FILES = ["version.json", "cache-manifest.json", "sw.js"];
   var ATTEMPT_TTL_MS = 10 * 60 * 1e3;
   var matchesRule = (path, rule) => !!rule && ((rule.paths?.includes(path) ?? false) || (rule.prefixes?.some((prefix) => path.startsWith(prefix)) ?? false));
@@ -72,7 +73,7 @@
       }
     } catch {
     }
-    try {
+    const precacheShell = async () => {
       const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: "no-store" });
       if (!res.ok) return;
       const manifest = normalizeCacheManifest(await res.json());
@@ -88,8 +89,12 @@
           }
         })
       );
+    };
+    try {
+      await precacheShell();
     } catch {
     }
+    return await cache.match(scope()) !== void 0;
   };
   var putInCache = async (cache, key, response) => {
     try {
@@ -138,6 +143,23 @@
           );
         }
         await self.clients.claim();
+      })()
+    );
+  });
+  self.addEventListener("message", (event) => {
+    const data = event.data;
+    if (data?.type !== CLEAR_CACHES_MESSAGE) return;
+    const port = event.ports[0];
+    port?.postMessage({ type: "accepted" });
+    event.waitUntil(
+      (async () => {
+        let ok = false;
+        try {
+          await caches.delete(CACHE_NAME);
+          ok = await precacheAppShell();
+        } catch {
+        }
+        port?.postMessage({ type: "done", ok });
       })()
     );
   });

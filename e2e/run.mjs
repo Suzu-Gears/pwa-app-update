@@ -179,7 +179,22 @@ async function scenario(browserName, name, mode) {
 
     // 8. 「キャッシュを削除」の直後にオフラインで起動しても開ける (入口とアプリシェルをその場で保存し直す)
     server.set({ dir: dir('v4'), manifestDir: '' });
-    await page.evaluate(() => window.fixture.updater.clearCaches());
+    const unregistered = await page.evaluate(async () => {
+      let calls = 0;
+      const original = ServiceWorkerRegistration.prototype.unregister;
+      ServiceWorkerRegistration.prototype.unregister = function () {
+        calls++;
+        return original.call(this);
+      };
+      try {
+        await window.fixture.updater.clearCaches();
+      } finally {
+        ServiceWorkerRegistration.prototype.unregister = original;
+      }
+      return calls;
+    });
+    // 解除してすぐ登録し直すと、iOS の Safari はアプリを閉じた時点で登録が消える
+    check(unregistered === 0, '8. PWA の削除では SW の登録を解除しない', unregistered);
     info = await swInfo();
     check(info.regs === 1, '8. 削除後も SW が登録されている', info);
     check(info.keys.includes(base) && info.keys.includes(`${base}index.html`), '8. 削除後に入口を保存し直す', info.keys);
@@ -200,6 +215,20 @@ async function scenario(browserName, name, mode) {
     await page.reload().catch(() => {});
     check(await waitStamp('v4'), '8. 削除直後にオフラインで v4 が起動');
     await context.setOffline(false);
+
+    // 9. 削除したあとアプリを閉じて (ページをすべて閉じて) 開き直しても、SW の登録が残っていてオフラインで開ける。
+    // WebKit は、解除した直後に登録し直しても削除予定が取り消されず、ページがすべて閉じた時点で登録が消える
+    await page.evaluate(() => window.fixture.updater.clearCaches());
+    await page.close();
+    await new Promise((r) => setTimeout(r, 1000));
+    await context.setOffline(true);
+    const reopened = await context.newPage();
+    await reopened.goto(url('?pwa')).catch(() => {});
+    check(await waitStamp('v4', reopened), '9. 削除して閉じたあと、オフラインで v4 が起動');
+    await context.setOffline(false);
+    if (!(await waitStamp('v4', reopened))) await reopened.goto(url('?pwa')).catch(() => {});
+    info = await swInfo(reopened).catch((e) => ({ error: String(e) }));
+    check(info.regs === 1 && info.controlled, '9. 開き直しても SW が登録されたまま', info);
   } catch (error) {
     failures.push(`${label}: 例外 ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`);
   } finally {
