@@ -1,3 +1,4 @@
+import './style.css';
 import { createAppUpdater, type AppUpdateConfig } from '../../../dist/index.js';
 
 declare const __BUILD_STAMP__: string;
@@ -12,6 +13,6 @@ const updater = createAppUpdater({
   dev: import.meta.env.DEV,
 });
 
-(window as unknown as { fixture: unknown }).fixture = { stamp: __BUILD_STAMP__, updater };
+(window as unknown as { fixture: unknown }).fixture = { stamp: __BUILD_STAMP__, updater, lazy: () => import('./lazy') };
 document.querySelector('#label')!.textContent = updater.runningVersionLabel;
 updater.start();

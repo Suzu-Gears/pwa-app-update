@@ -126,6 +126,8 @@ Cloudflare Pages では `public/_headers` に書きます。
 
 存在しないファイルに `index.html` を 200 で返すサーバー (Pages の SPA 扱い、Hono の `serveStatic` のフォールバックなど) でも、取り違えた HTML は保存しません。`/index.html` から `/` への転送も扱えます。
 
+配信が切り替わる途中は、前の版の `index.html` と新しい版のファイルが混ざって届くことがあります。入口の `index.html` は、それが読み込む `assets/` のファイルが揃ったときだけ保存します。版が食い違っていたら、1 秒後と、さらに 3 秒後に取り直します。それでも揃わなければ、次に開いたときに先読みし直します。
+
 ## 開発
 
 ```bash
@@ -144,6 +146,8 @@ npm run test:e2e   # 実際のブラウザでの確認 (Chrome と Playwright �
 5. オフラインで起動できること
 6. 最終手段 (reset) に落ちること
 7. 取得に失敗したら今の版のままになること
+8. 「キャッシュを削除」のあと、アプリを閉じてもオフラインで起動できること
+9. 配信の切り替わりの途中に先読みしても、オフラインで起動できること
 
 WebKit は `PLAYWRIGHT_BROWSERS_PATH` (既定 `/Volumes/Dev/.cache/ms-playwright`) から読みます。
 

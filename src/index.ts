@@ -1,7 +1,6 @@
 export {
   createAppUpdater,
   isPwaMode,
-  listReferencedAssetPaths,
   type AppUpdater,
   type AppUpdaterOptions,
   type ApplyUpdateResult,
@@ -12,6 +11,7 @@ export { messages, type Messages } from './messages.js';
 export {
   formatBuildStamp,
   formatVersionLabel,
+  listReferencedAssetPaths,
   normalizeCacheManifest,
   type AppUpdateConfig,
   type CacheManifest,

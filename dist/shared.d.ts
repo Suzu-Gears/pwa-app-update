@@ -67,6 +67,8 @@ export interface CacheManifest {
 }
 /** cache-manifest.json を読む。旧形式 (files が文字列の配列) も受ける */
 export declare function normalizeCacheManifest(raw: unknown): CacheManifest | null;
+/** index.html が読み込む assetsDir 以下のファイルを、マニフェストのパス形式で返す */
+export declare function listReferencedAssetPaths(html: string, base: string, assetsDir?: string): string[];
 /**
  * 同じバージョンへの更新を何段目まで試したか。リロードしても古いままの環境で
  * 無限リロードにならないよう、段を進めて最後は諦める。

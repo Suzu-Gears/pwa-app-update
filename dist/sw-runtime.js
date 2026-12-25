@@ -10,6 +10,7 @@
   var isPassthroughPath = (path, config2) => BUILD_INFO_FILES.includes(path) || matchesRule(path, config2.passthrough);
   var isShellPath = (path, config2) => !isEntryPath(path) && !isPassthroughPath(path, config2) && matchesRule(path, config2.shell ?? { prefixes: [""] });
   var isKeepAssetPath = (path, config2) => !isPassthroughPath(path, config2) && !isShellPath(path, config2) && matchesRule(path, config2.keepAssets);
+  var isHashedPath = (path, config2) => path.startsWith(`${config2.assetsDir ?? "assets"}/`);
   function normalizeCacheManifest(raw) {
     if (!raw || typeof raw !== "object") return null;
     const source = raw;
@@ -29,6 +30,22 @@
       totalSize: files.reduce((sum, f) => sum + f.size, 0),
       files
     };
+  }
+  function listReferencedAssetPaths(html, base, assetsDir = "assets") {
+    const origin = "https://app.invalid";
+    const baseUrl = new URL(base, origin);
+    const assetsPrefix = `${baseUrl.pathname}${assetsDir}/`;
+    const paths = [];
+    for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+      try {
+        const url = new URL(match[1], baseUrl);
+        if (url.origin === origin && url.pathname.startsWith(assetsPrefix)) {
+          paths.push(url.pathname.slice(baseUrl.pathname.length));
+        }
+      } catch {
+      }
+    }
+    return paths;
   }
 
   // src/sw-runtime.ts
@@ -60,41 +77,84 @@
     if (isKeepAssetPath(path, config)) return "keep";
     return null;
   };
-  var precacheAppShell = async () => {
-    const cache = await caches.open(CACHE_NAME);
+  var PRECACHE_RETRY_DELAYS_MS = [1e3, 3e3];
+  var fetchEntry = async () => {
+    const response = await fetch(scopeUrl("index.html"), { cache: "no-store" });
+    return response.status === 200 && isHtmlResponse(response) ? stripRedirect(response) : null;
+  };
+  var fetchShellPaths = async () => {
     try {
-      if (!await cache.match(scope())) {
-        const response = await fetch(scopeUrl("index.html"), { cache: "no-store" });
-        if (response.status === 200 && isHtmlResponse(response)) {
-          const shell = await stripRedirect(response);
-          await cache.put(scopeUrl("index.html"), shell.clone());
-          await cache.put(scope(), shell);
+      const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: "no-store" });
+      const manifest = res.ok ? normalizeCacheManifest(await res.json()) : null;
+      return manifest && manifest.files.map((f) => f.path).filter((path) => isShellPath(path, config));
+    } catch {
+      return null;
+    }
+  };
+  var ensureCached = async (cache, path, refresh = false) => {
+    const url = scopeUrl(path);
+    try {
+      if (await cache.match(url, { ignoreVary: true })) return true;
+      for (const mode of refresh ? ["no-cache", "reload"] : ["default", "reload"]) {
+        const response = await fetch(url, { cache: mode });
+        if (response.status === 200 && !isHtmlResponse(response)) {
+          await cache.put(url, await stripRedirect(response));
+          return true;
         }
       }
     } catch {
     }
-    const precacheShell = async () => {
-      const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: "no-store" });
-      if (!res.ok) return;
-      const manifest = normalizeCacheManifest(await res.json());
-      if (!manifest) return;
-      await Promise.all(
-        manifest.files.map((f) => f.path).filter((path) => isShellPath(path, config)).map(async (path) => {
-          const url = scopeUrl(path);
-          if (await cache.match(url, { ignoreVary: true })) return;
-          try {
-            const response = await fetch(url);
-            if (response.status === 200 && !isHtmlResponse(response)) await cache.put(url, await stripRedirect(response));
-          } catch {
-          }
+    return false;
+  };
+  var ensureAllCached = async (cache, paths) => (await Promise.all(paths.map((path) => ensureCached(cache, path)))).every(Boolean);
+  var referencedBy = async (entry) => listReferencedAssetPaths(await entry.clone().text(), new URL(scope()).pathname, config.assetsDir);
+  var precacheOnce = async (cache, isLast) => {
+    const shellPaths = await fetchShellPaths();
+    const ensureShell = async (refresh) => {
+      const results = await Promise.all(
+        (shellPaths ?? []).map(async (path) => {
+          const hashed = isHashedPath(path, config);
+          return await ensureCached(cache, path, refresh && !hashed) || !hashed;
         })
       );
+      return shellPaths !== null && results.every(Boolean);
     };
-    try {
-      await precacheShell();
-    } catch {
+    const saved = await cache.match(scope());
+    if (saved && await ensureAllCached(cache, await referencedBy(saved))) return ensureShell(false);
+    const entry = await fetchEntry();
+    if (!entry) return false;
+    const referenced = await referencedBy(entry);
+    const sameDeploy = shellPaths !== null && referenced.every((path) => shellPaths.includes(path));
+    if (!sameDeploy && !isLast) return false;
+    if (!await ensureAllCached(cache, referenced)) return false;
+    const oldFiles = (await cache.keys()).filter((request) => {
+      const path = toPath(new URL(request.url));
+      return path !== null && isShellPath(path, config) && !isHashedPath(path, config);
+    });
+    await Promise.all(oldFiles.map((request) => cache.delete(request)));
+    await cache.put(scopeUrl("index.html"), entry.clone());
+    await cache.put(scope(), entry);
+    return await ensureShell(true) && sameDeploy;
+  };
+  var precacheAppShell = async () => {
+    for (let i = 0; i <= PRECACHE_RETRY_DELAYS_MS.length; i++) {
+      if (i > 0) await new Promise((resolve) => setTimeout(resolve, PRECACHE_RETRY_DELAYS_MS[i - 1]));
+      const cache = await caches.open(CACHE_NAME);
+      const complete = await precacheOnce(cache, i === PRECACHE_RETRY_DELAYS_MS.length).catch(() => false);
+      if (complete || !navigator.onLine) break;
     }
-    return await cache.match(scope()) !== void 0;
+    return await (await caches.open(CACHE_NAME)).match(scope()) !== void 0;
+  };
+  var FILL_SHARE_LIMIT_MS = 15e3;
+  var filling = null;
+  var fillingSince = 0;
+  var fillAppShell = () => {
+    if (filling && Date.now() - fillingSince < FILL_SHARE_LIMIT_MS) return filling;
+    fillingSince = Date.now();
+    const run = filling = precacheAppShell().finally(() => {
+      if (filling === run) filling = null;
+    });
+    return run;
   };
   var putInCache = async (cache, key, response) => {
     try {
@@ -102,32 +162,40 @@
     } catch {
     }
   };
-  var respond = async (request, kind) => {
+  var respondEntry = async (event) => {
     const cache = await caches.open(CACHE_NAME);
-    const key = kind === "entry" ? scope() : request;
-    const cached = await cache.match(key, { ignoreVary: true });
-    if (cached) return kind === "entry" ? stripRedirect(cached) : cached;
+    const cached = await cache.match(scope(), { ignoreVary: true });
+    if (cached && await ensureAllCached(cache, await referencedBy(cached))) return stripRedirect(cached);
     try {
-      const isRange = kind === "keep" && config.keepAssets?.rangeRequests === true && request.headers.has("range");
-      const response = isRange ? await fetch(request.url, { credentials: "same-origin" }) : await fetch(request);
-      const storable = response.status === 200 && kind === "entry" === isHtmlResponse(response);
-      if (storable) {
-        const saving = putInCache(cache, isRange ? request.url : key, response.clone());
-        if (request.destination === "") await saving;
-      }
+      const response = await fetch(event.request);
+      event.waitUntil(fillAppShell());
       return response;
     } catch (error) {
-      if (kind === "entry") {
-        const fallback = await cache.match(scope());
-        if (fallback) return stripRedirect(fallback);
-      }
+      if (cached) return stripRedirect(cached);
       throw error;
     }
+  };
+  var respond = async (request, kind) => {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(request, { ignoreVary: true });
+    if (cached) return cached;
+    const isRange = kind === "keep" && config.keepAssets?.rangeRequests === true && request.headers.has("range");
+    let response = isRange ? await fetch(request.url, { credentials: "same-origin" }) : await fetch(request);
+    if (kind === "shell" && isHashedPath(toPath(new URL(request.url)) ?? "", config) && isHtmlResponse(response)) {
+      response = await fetch(request.url, { cache: "reload", credentials: "same-origin" });
+      if (isHtmlResponse(response)) return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+    }
+    const storable = response.status === 200 && !isHtmlResponse(response);
+    if (storable) {
+      const saving = putInCache(cache, isRange ? request.url : request, response.clone());
+      if (request.destination === "") await saving;
+    }
+    return response;
   };
   self.addEventListener("install", (event) => {
     event.waitUntil(
       (async () => {
-        await precacheAppShell();
+        await fillAppShell();
         await self.skipWaiting();
       })()
     );
@@ -156,7 +224,8 @@
         let ok = false;
         try {
           await caches.delete(CACHE_NAME);
-          ok = await precacheAppShell();
+          filling = null;
+          ok = await fillAppShell();
         } catch {
         }
         port?.postMessage({ type: "done", ok });
@@ -166,7 +235,7 @@
   self.addEventListener("fetch", (event) => {
     const kind = classify(event.request);
     if (!kind) return;
-    event.respondWith(respond(event.request, kind));
+    event.respondWith(kind === "entry" ? respondEntry(event) : respond(event.request, kind));
     event.stopImmediatePropagation();
   });
   self.pwaAppUpdate = {

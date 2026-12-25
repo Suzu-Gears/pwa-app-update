@@ -52,6 +52,25 @@ export function normalizeCacheManifest(raw) {
         files,
     };
 }
+/** index.html が読み込む assetsDir 以下のファイルを、マニフェストのパス形式で返す */
+export function listReferencedAssetPaths(html, base, assetsDir = 'assets') {
+    const origin = 'https://app.invalid';
+    const baseUrl = new URL(base, origin);
+    const assetsPrefix = `${baseUrl.pathname}${assetsDir}/`;
+    const paths = [];
+    for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+        try {
+            const url = new URL(match[1], baseUrl);
+            if (url.origin === origin && url.pathname.startsWith(assetsPrefix)) {
+                paths.push(url.pathname.slice(baseUrl.pathname.length));
+            }
+        }
+        catch {
+            // URL として読めない属性は無視する
+        }
+    }
+    return paths;
+}
 /** 試行記録 (localStorage の値) から、同じバージョンへ直近に試した段を読む。stage の無い旧形式は reset 済みとみなす */
 export function parseRecentAttempt(raw, version, now) {
     if (!raw)

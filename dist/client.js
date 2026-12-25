@@ -18,7 +18,7 @@
  * - SW で Web Push を受けるアプリは、解除すると購読が消える
  */
 import { messages as defaultMessages } from './messages.js';
-import { attemptKey, CLEAR_CACHES_MESSAGE, formatVersionLabel, isEntryPath, isHashedPath, isKeepAssetPath, isShellPath, nextStage, normalizeCacheManifest, parseRecentAttempt, UPDATE_QUERY_PARAM, } from './shared.js';
+import { attemptKey, CLEAR_CACHES_MESSAGE, formatVersionLabel, isEntryPath, isHashedPath, isKeepAssetPath, isShellPath, listReferencedAssetPaths, nextStage, normalizeCacheManifest, parseRecentAttempt, UPDATE_QUERY_PARAM, } from './shared.js';
 const FETCH_TIMEOUT_MS = 5000;
 /** 「キャッシュを削除」を SW が受け付けたと返すまでの待ち時間。返さない SW (古い版) ならページ側で消す */
 const CLEAR_ACCEPT_TIMEOUT_MS = 2000;
@@ -30,25 +30,6 @@ const SHELL_FETCH_CONCURRENCY = 6;
 export const isPwaMode = () => window.matchMedia('(display-mode: standalone)').matches ||
     navigator.standalone === true ||
     new URLSearchParams(window.location.search).has('pwa');
-/** index.html が読み込む assetsDir 以下のファイルを、マニフェストのパス形式で返す */
-export function listReferencedAssetPaths(html, base, assetsDir = 'assets') {
-    const origin = 'https://app.invalid';
-    const baseUrl = new URL(base, origin);
-    const assetsPrefix = `${baseUrl.pathname}${assetsDir}/`;
-    const paths = [];
-    for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
-        try {
-            const url = new URL(match[1], baseUrl);
-            if (url.origin === origin && url.pathname.startsWith(assetsPrefix)) {
-                paths.push(url.pathname.slice(baseUrl.pathname.length));
-            }
-        }
-        catch {
-            // URL として読めない属性は無視する
-        }
-    }
-    return paths;
-}
 const normalizeBase = (base) => {
     if (!base)
         return '/';

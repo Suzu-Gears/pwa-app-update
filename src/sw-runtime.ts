@@ -12,9 +12,11 @@ import {
   type AppUpdateConfig,
   CLEAR_CACHES_MESSAGE,
   isEntryPath,
+  isHashedPath,
   isKeepAssetPath,
   isPassthroughPath,
   isShellPath,
+  listReferencedAssetPaths,
   normalizeCacheManifest,
   UPDATE_QUERY_PARAM,
 } from './shared.js';
@@ -75,52 +77,121 @@ const classify = (request: Request): Kind | null => {
   return null;
 };
 
-/** アプリの起動に必要なファイルを先読みする。入口が保存されていれば真 */
-const precacheAppShell = async (): Promise<boolean> => {
-  const cache = await caches.open(CACHE_NAME);
+/** 先読みが揃わなかったとき (配信の切り替わりの途中など) に、待ってから取り直す間隔 */
+const PRECACHE_RETRY_DELAYS_MS = [1000, 3000];
+
+const fetchEntry = async (): Promise<Response | null> => {
+  const response = await fetch(scopeUrl('index.html'), { cache: 'no-store' });
+  return response.status === 200 && isHtmlResponse(response) ? stripRedirect(response) : null;
+};
+
+/** マニフェストに載っているアプリシェル。マニフェストが無い・読めないなら null */
+const fetchShellPaths = async (): Promise<string[] | null> => {
   try {
-    // すでに入口があるなら上書きしない。sw.js 自体が更新されてインストールし直されたときに、
-    // ページ側の更新処理を通さず新しいバージョンへ切り替わってしまうのを防ぐ
-    if (!(await cache.match(scope()))) {
-      const response = await fetch(scopeUrl('index.html'), { cache: 'no-store' });
-      if (response.status === 200 && isHtmlResponse(response)) {
-        const shell = await stripRedirect(response);
-        // PWA の起動は index.html ではなくスコープへのナビゲーションになる。同じ内容を両方のキーで保存する
-        await cache.put(scopeUrl('index.html'), shell.clone());
-        await cache.put(scope(), shell);
+    const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: 'no-store' });
+    const manifest = res.ok ? normalizeCacheManifest(await res.json()) : null;
+    return manifest && manifest.files.map((f) => f.path).filter((path) => isShellPath(path, config));
+  } catch {
+    return null;
+  }
+};
+
+/** キャッシュに無ければ取って保存する。保存されていれば真。refresh なら、HTTP キャッシュの古いものも使わない */
+const ensureCached = async (cache: Cache, path: string, refresh = false): Promise<boolean> => {
+  const url = scopeUrl(path);
+  try {
+    if (await cache.match(url, { ignoreVary: true })) return true;
+    // 配信が切り替わる途中は、まだ無い・もう無いファイルの代わりに index.html が返る。assets/ の恒久キャッシュの
+    // 指定が付いたまま HTTP キャッシュに残ることがあるので、2 回目は HTTP キャッシュを使わずに取り直す
+    for (const mode of refresh ? (['no-cache', 'reload'] as const) : (['default', 'reload'] as const)) {
+      const response = await fetch(url, { cache: mode });
+      if (response.status === 200 && !isHtmlResponse(response)) {
+        await cache.put(url, await stripRedirect(response));
+        return true;
       }
     }
   } catch {
-    // 取れなくても登録自体は続ける (ランタイムキャッシュで補う)
+    // 個別の失敗は呼び出し元が判断する
   }
-  const precacheShell = async () => {
-    const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: 'no-store' });
-    if (!res.ok) return;
-    const manifest = normalizeCacheManifest(await res.json());
-    if (!manifest) return;
-    await Promise.all(
-      manifest.files
-        .map((f) => f.path)
-        .filter((path) => isShellPath(path, config))
-        .map(async (path) => {
-          const url = scopeUrl(path);
-          if (await cache.match(url, { ignoreVary: true })) return;
-          try {
-            const response = await fetch(url);
-            // 読み込み中にデプロイが入れ替わると、消えたファイルの代わりに index.html が返る
-            if (response.status === 200 && !isHtmlResponse(response)) await cache.put(url, await stripRedirect(response));
-          } catch {
-            // 個別の失敗は無視する
-          }
-        }),
+  return false;
+};
+
+const ensureAllCached = async (cache: Cache, paths: string[]): Promise<boolean> =>
+  (await Promise.all(paths.map((path) => ensureCached(cache, path)))).every(Boolean);
+
+/** 入口の HTML が読み込む assets/ のファイル */
+const referencedBy = async (entry: Response): Promise<string[]> =>
+  listReferencedAssetPaths(await entry.clone().text(), new URL(scope()).pathname, config.assetsDir);
+
+/**
+ * 1 回分の先読み。全部揃ったら真。入口は、それが読み込むファイルを保存し終えたときだけ保存する。
+ * 入口だけが残ると、その版のファイルがサーバーから消えたあとは、オンラインでも真っ白のまま戻れなくなる
+ */
+const precacheOnce = async (cache: Cache, isLast: boolean): Promise<boolean> => {
+  const shellPaths = await fetchShellPaths();
+  const ensureShell = async (refresh: boolean) => {
+    const results = await Promise.all(
+      (shellPaths ?? []).map(async (path) => {
+        const hashed = isHashedPath(path, config);
+        return (await ensureCached(cache, path, refresh && !hashed)) || !hashed;
+      }),
     );
+    return shellPaths !== null && results.every(Boolean);
   };
-  try {
-    await precacheShell();
-  } catch {
-    // マニフェストが無い環境でも登録自体は続ける
+
+  // すでに動く入口があるなら上書きしない。sw.js 自体が更新されてインストールし直されたときに、
+  // ページ側の更新処理を通さず新しいバージョンへ切り替わってしまうのを防ぐ
+  const saved = await cache.match(scope());
+  if (saved && (await ensureAllCached(cache, await referencedBy(saved)))) return ensureShell(false);
+
+  const entry = await fetchEntry();
+  if (!entry) return false;
+  const referenced = await referencedBy(entry);
+  // 入口とマニフェストが別のデプロイのもの。少し待てば揃うことが多い。最後まで揃わなければ、受け取った入口の
+  // 版で起動できるようにしておく (新しい版へは、次に開いたときのページ側の更新で移る)
+  const sameDeploy = shellPaths !== null && referenced.every((path) => shellPaths.includes(path));
+  if (!sameDeploy && !isLast) return false;
+  if (!(await ensureAllCached(cache, referenced))) return false;
+  // 名前にハッシュの無いファイルは、壊れた入口と一緒に残っていた前の版のものかもしれない。入口より先に消し、
+  // このあとの取り直しが失敗・中断しても、次に要るときにネットワークから取るようにする
+  const oldFiles = (await cache.keys()).filter((request) => {
+    const path = toPath(new URL(request.url));
+    return path !== null && isShellPath(path, config) && !isHashedPath(path, config);
+  });
+  await Promise.all(oldFiles.map((request) => cache.delete(request)));
+  // PWA の起動は index.html ではなくスコープへのナビゲーションになる。同じ内容を両方のキーで保存する
+  await cache.put(scopeUrl('index.html'), entry.clone());
+  await cache.put(scope(), entry);
+  // 残りは起動には要らないので、入口の保存を待たせない
+  return (await ensureShell(true)) && sameDeploy;
+};
+
+/** アプリの起動に必要なファイルを先読みする。入口が保存されていれば真 */
+const precacheAppShell = async (): Promise<boolean> => {
+  for (let i = 0; i <= PRECACHE_RETRY_DELAYS_MS.length; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, PRECACHE_RETRY_DELAYS_MS[i - 1]));
+    // 待っている間にページの更新処理 (reset) がキャッシュを消すことがある。消えたキャッシュに書き続けないよう、毎回開き直す
+    const cache = await caches.open(CACHE_NAME);
+    // 取れなくても登録自体は続ける (次に開いたときの respondEntry が先読みし直す)
+    const complete = await precacheOnce(cache, i === PRECACHE_RETRY_DELAYS_MS.length).catch(() => false);
+    if (complete || !navigator.onLine) break;
   }
-  return (await cache.match(scope())) !== undefined;
+  return (await (await caches.open(CACHE_NAME)).match(scope())) !== undefined;
+};
+
+/** 始まってからこれより長い先読みには相乗りしない (返ってこない通信が 1 本あると、いつまでも終わらない) */
+const FILL_SHARE_LIMIT_MS = 15000;
+let filling: Promise<boolean> | null = null;
+let fillingSince = 0;
+
+/** アプリシェルを先読みする。走っている先読みがあれば相乗りする */
+const fillAppShell = (): Promise<boolean> => {
+  if (filling && Date.now() - fillingSince < FILL_SHARE_LIMIT_MS) return filling;
+  fillingSince = Date.now();
+  const run = (filling = precacheAppShell().finally(() => {
+    if (filling === run) filling = null;
+  }));
+  return run;
 };
 
 const putInCache = async (cache: Cache, key: Request | string, response: Response) => {
@@ -131,43 +202,58 @@ const putInCache = async (cache: Cache, key: Request | string, response: Respons
   }
 };
 
-const respond = async (request: Request, kind: Kind): Promise<Response> => {
+/**
+ * 入口への画面遷移。保存した入口は、それが読み込むファイルがある (補える) ときだけ使う。無ければネットワークの入口を返す。
+ * 受け取った入口はここでは保存せず、ファイルが揃うことを確かめる先読みに任せる
+ */
+const respondEntry = async (event: FetchEvent): Promise<Response> => {
   const cache = await caches.open(CACHE_NAME);
-  const key: Request | string = kind === 'entry' ? scope() : request;
-  // 先読みの fetch とページからの読み込み (module script は Origin 付き) でリクエストヘッダーが
-  // 違うので、Vary: Origin を返すサーバーでも一致させる
-  const cached = await cache.match(key, { ignoreVary: true });
-  if (cached) return kind === 'entry' ? stripRedirect(cached) : cached;
+  const cached = await cache.match(scope(), { ignoreVary: true });
+  if (cached && (await ensureAllCached(cache, await referencedBy(cached)))) return stripRedirect(cached);
   try {
-    // <audio> は Range 付きで要求し、サーバーは 206 (部分応答) を返す。206 は Cache Storage に
-    // 保存できないので、Range を外して全体を取り、200 として保存・応答する
-    const isRange = kind === 'keep' && config.keepAssets?.rangeRequests === true && request.headers.has('range');
-    const response = isRange ? await fetch(request.url, { credentials: 'same-origin' }) : await fetch(request);
-    // 存在しないファイルにも index.html を 200 で返すサーバーがあるので、入口以外で HTML が返ったら保存しない。
-    // サーバー停止中の 502 なども保存しない
-    const storable = response.status === 200 && (kind === 'entry') === isHtmlResponse(response);
-    if (storable) {
-      const saving = putInCache(cache, isRange ? request.url : key, response.clone());
-      // ページの fetch() (「すべてダウンロード」など) は、受け取ってすぐキャッシュを数え直すことがある。
-      // 保存を終えてから応答し、直後に 1 件足りなく見えないようにする。
-      // <img> や <audio>、スクリプトなどの読み込み (destination が空でない) は待たせない
-      if (request.destination === '') await saving;
-    }
+    const response = await fetch(event.request);
+    event.waitUntil(fillAppShell());
     return response;
   } catch (error) {
-    // オフラインでの画面遷移 (起動・リロード) は入口のキャッシュで受ける
-    if (kind === 'entry') {
-      const fallback = await cache.match(scope());
-      if (fallback) return stripRedirect(fallback);
-    }
+    // オフラインでは、あるもので応える
+    if (cached) return stripRedirect(cached);
     throw error;
   }
+};
+
+const respond = async (request: Request, kind: Exclude<Kind, 'entry'>): Promise<Response> => {
+  const cache = await caches.open(CACHE_NAME);
+  // 先読みの fetch とページからの読み込み (module script は Origin 付き) でリクエストヘッダーが
+  // 違うので、Vary: Origin を返すサーバーでも一致させる
+  const cached = await cache.match(request, { ignoreVary: true });
+  if (cached) return cached;
+  // <audio> は Range 付きで要求し、サーバーは 206 (部分応答) を返す。206 は Cache Storage に
+  // 保存できないので、Range を外して全体を取り、200 として保存・応答する
+  const isRange = kind === 'keep' && config.keepAssets?.rangeRequests === true && request.headers.has('range');
+  let response = isRange ? await fetch(request.url, { credentials: 'same-origin' }) : await fetch(request);
+  // 配信が切り替わる途中に assets/ の代わりに返った index.html は、恒久キャッシュの指定が付いていることがある。
+  // そのまま渡すと Chrome はそれを覚え、あとで本物が揃っても使い続けて起動しない。取り直し、だめなら無いものとして返す
+  if (kind === 'shell' && isHashedPath(toPath(new URL(request.url)) ?? '', config) && isHtmlResponse(response)) {
+    response = await fetch(request.url, { cache: 'reload', credentials: 'same-origin' });
+    if (isHtmlResponse(response)) return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  }
+  // 存在しないファイルにも index.html を 200 で返すサーバーがあるので、HTML が返ったら保存しない。
+  // サーバー停止中の 502 なども保存しない
+  const storable = response.status === 200 && !isHtmlResponse(response);
+  if (storable) {
+    const saving = putInCache(cache, isRange ? request.url : request, response.clone());
+    // ページの fetch() (「すべてダウンロード」など) は、受け取ってすぐキャッシュを数え直すことがある。
+    // 保存を終えてから応答し、直後に 1 件足りなく見えないようにする。
+    // <img> や <audio>、スクリプトなどの読み込み (destination が空でない) は待たせない
+    if (request.destination === '') await saving;
+  }
+  return response;
 };
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
-      await precacheAppShell();
+      await fillAppShell();
       await self.skipWaiting();
     })(),
   );
@@ -204,7 +290,9 @@ self.addEventListener('message', (event) => {
       try {
         // 中身を 1 件ずつ消すと、WebKit ではそのあと同じ URL を保存しても見えないことがあるので、まるごと消して作り直す
         await caches.delete(CACHE_NAME);
-        ok = await precacheAppShell();
+        // 走っている先読みは、消す前のキャッシュに書いていることがあるので、相乗りしない
+        filling = null;
+        ok = await fillAppShell();
       } catch {
         // 失敗はページへ返す
       }
@@ -216,7 +304,7 @@ self.addEventListener('message', (event) => {
 self.addEventListener('fetch', (event) => {
   const kind = classify(event.request);
   if (!kind) return;
-  event.respondWith(respond(event.request, kind));
+  event.respondWith(kind === 'entry' ? respondEntry(event) : respond(event.request, kind));
   // 後ろに書かれたアプリ固有の fetch リスナーには渡さない
   event.stopImmediatePropagation();
 });

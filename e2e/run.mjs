@@ -1,9 +1,9 @@
 // 実際のブラウザで更新の流れを確かめる。
 // パッケージをビルド → テスト用アプリを設定ごとに 5 つの版でビルド → テスト用サーバーで配信を切り替えながら、
-// Chrome と WebKit (Playwright) × 設定 (all / split) × サーバー (pages / plain) の組み合わせで流す。
+// Chrome と WebKit (Playwright) × 設定 (all / split) × サーバー (pages / plain) の組み合わせを並べて流す。
 //
 // 使い方: npm run test:e2e
-//   E2E_BROWSERS=chromium で片方だけ。WebKit は PLAYWRIGHT_BROWSERS_PATH (既定 /Volumes/Dev/.cache/ms-playwright) から読む。
+//   E2E_BROWSERS=chromium で片方だけ。E2E_CONCURRENCY で並べる数 (既定 8)。WebKit は PLAYWRIGHT_BROWSERS_PATH (既定 /Volumes/Dev/.cache/ms-playwright) から読む。
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -43,12 +43,11 @@ for (const name of Object.keys(configs)) {
   }
 }
 
-const server = await startServer();
 const failures = [];
 let passed = 0;
 
-async function scenario(browserName, name, mode) {
-  const label = `${browserName}/${name}/${mode}`;
+async function scenario(server, browserName, name, mode) {
+  const label = `scenario ${browserName}/${name}/${mode}`;
   const check = (ok, what, detail) => {
     if (ok) passed++;
     else failures.push(`${label}: ${what}${detail === undefined ? '' : ` (${JSON.stringify(detail)})`}`);
@@ -237,17 +236,322 @@ async function scenario(browserName, name, mode) {
   }
 }
 
-const browsers = (process.env.E2E_BROWSERS ?? 'chromium,webkit').split(',');
-for (const browserName of browsers) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 条件が成り立つまで待つ */
+const until = async (test, ms = 8000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await test()) return true;
+  return false;
+};
+
+/**
+ * 配信の切り替わりの途中 (入口の HTML は前の版、ほかは新しい版) に先読みしても、オフラインで起動できるか。
+ * 入口だけが保存され、それが読み込むファイルが無い状態になると、オフラインでは真っ白になる。
+ */
+async function deployRace(server, browserName, name, mode) {
+  const label = `deployRace ${browserName}/${name}/${mode}`;
+  const { base, config } = configs[name];
+  const dir = (v) => resolve(outRoot, name, v);
+  const url = `${server.origin}${base}?pwa`;
+  const settled = { dir: dir('v1'), base, mode, swSuffix: '', manifestDir: '', entryDir: '', entryHits: Infinity, extraDir: '', missingHits: 0, missingMatch: '', slowMatch: '', hangOnce: '' };
+  const browser =
+    browserName === 'chromium' ? await chromium.launch({ channel: 'chrome', headless: true }) : await webkit.launch({ executablePath: webkitExecutable(), headless: true });
+
+  const run = async (what, body) => {
+    const check = (ok, detail) => {
+      if (ok) passed++;
+      else failures.push(`${label}: ${what}${detail === undefined ? '' : ` (${JSON.stringify(detail)})`}`);
+    };
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const stampIs = (v) =>
+      page.waitForFunction((s) => window.fixture?.stamp === s, stamps[name][v], { timeout: 5000 }).then(
+        () => true,
+        () => false,
+      );
+    /** 保存した入口の HTML が読み込むファイルのうち、キャッシュに無いもの。入口が無ければ null */
+    const missing = () =>
+      page.evaluate(
+        async ([cacheName, scope]) => {
+          const cache = await caches.open(cacheName);
+          const entry = await cache.match(scope);
+          if (!entry) return null;
+          const html = await entry.text();
+          const paths = [...html.matchAll(/(?:src|href)="([^"]*assets\/[^"]+)"/g)].map((m) => m[1]);
+          const found = await Promise.all(paths.map((p) => cache.match(new URL(p, location.href).href, { ignoreVary: true })));
+          return paths.filter((_, i) => !found[i]);
+        },
+        [config.cacheName, `${server.origin}${base}`],
+      );
+    /** 名前にハッシュの無いアプリシェルが、どの版のものか */
+    const plainFileVersion = () =>
+      page.evaluate(
+        async ([cacheName, url]) => (await (await caches.open(cacheName)).match(url))?.text(),
+        [config.cacheName, `${server.origin}${base}icons/build.txt`],
+      );
+    const offlineBoots = async (v) => {
+      await context.setOffline(true);
+      await page.reload().catch(() => {});
+      const ok = await stampIs(v);
+      await context.setOffline(false);
+      return ok;
+    };
+    const install = async () => {
+      await page.goto(url);
+      await page.evaluate(() => navigator.serviceWorker.ready);
+      await page.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 15000 });
+    };
+    /** 恒久キャッシュの assets/ は、サーバーから消えてもブラウザの HTTP キャッシュから取り戻せる。それも無い状態にする */
+    const forgetHttpCache = async () => {
+      if (browserName !== 'chromium') return;
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Network.clearBrowserCache');
+      await cdp.detach();
+    };
+    const reinstallSw = async (suffix) => {
+      server.set({ swSuffix: suffix });
+      await page.evaluate(async () => {
+        const reg = await navigator.serviceWorker.ready;
+        const changed = new Promise((r) => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }));
+        await reg.update();
+        await changed;
+      });
+    };
+    const clear = () => page.evaluate(() => window.fixture.updater.clearCaches());
+    try {
+      server.set(settled);
+      await body({ page, check, stampIs, missing, offlineBoots, install, reinstallSw, clear, forgetHttpCache, plainFileVersion });
+    } catch (error) {
+      failures.push(`${label}: ${what}: 例外 ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`);
+    } finally {
+      server.set(settled);
+      await context.close();
+    }
+  };
+
+  // ページの表示と、SW の 1 回目の先読みだけが前の版の HTML を受け取る
+  const midway = { dir: dir('v2'), entryDir: dir('v1'), entryHits: Infinity, extraDir: dir('v1') };
+  try {
+    await run('10. 初回の先読み中に切り替わりが済めば、新しい版で揃う', async ({ check, missing, offlineBoots, install }) => {
+      server.set({ ...midway, entryHits: 2 });
+      await install();
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v2'), 'オフラインで v2');
+    });
+    await run('11. 切り替わりが済まなくても、受け取った入口のファイルを揃える', async ({ check, missing, offlineBoots, install }) => {
+      server.set(midway);
+      await install();
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v1'), 'オフラインで v1');
+    });
+    await run('12. 「キャッシュを削除」が切り替わりと重なっても起動できる', async ({ check, missing, offlineBoots, install, clear }) => {
+      await install();
+      server.set({ ...midway, entryHits: 1 });
+      await clear();
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v2'), 'オフラインで v2');
+    });
+    await run('13. 入口のファイルがもう取れないなら、入口を保存しない', async ({ page, check, stampIs, missing, offlineBoots, install, clear, forgetHttpCache }) => {
+      await install();
+      await forgetHttpCache();
+      server.set({ ...midway, extraDir: '' });
+      await clear();
+      check((await missing()) === null, await missing());
+      server.set({ entryDir: '' });
+      await page.reload();
+      check(await stampIs('v2'), '切り替わりが済めば v2 で起動');
+      check(await offlineBoots('v2'), 'そのあとオフラインでも v2');
+    });
+    const breakCache = (page) =>
+      page.evaluate(async (cacheName) => {
+        const cache = await caches.open(cacheName);
+        for (const r of await cache.keys()) if (r.url.includes('/assets/')) await cache.delete(r);
+      }, config.cacheName);
+    await run('14. すでに壊れたキャッシュは、SW の入れ直しで足りないファイルを補う', async ({ page, check, missing, offlineBoots, install, reinstallSw, plainFileVersion }) => {
+      await install();
+      await breakCache(page);
+      server.set({ dir: dir('v2'), extraDir: dir('v1') });
+      await reinstallSw('heal-1');
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v1'), '版は勝手に変えず、オフラインで v1');
+      check((await plainFileVersion()) === 'v1', 'ハッシュの無いファイルも v1 のまま');
+    });
+    await run('15. 補えないほど古ければ、新しい版で保存し直す', async ({ page, check, missing, offlineBoots, install, reinstallSw, forgetHttpCache, plainFileVersion }) => {
+      await install();
+      await forgetHttpCache();
+      await breakCache(page);
+      server.set({ dir: dir('v2') });
+      await reinstallSw('heal-2');
+      check((await plainFileVersion()) === 'v2', 'ハッシュの無いファイルも v2');
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v2'), 'オフラインで v2');
+    });
+    await run('16. JS の代わりに index.html が返ってきても、あとで取り直す', async ({ check, missing, offlineBoots, install, clear }) => {
+      await install();
+      server.set({ dir: dir('v2'), missingHits: 2 });
+      await clear();
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v2'), 'オフラインで v2');
+    });
+    const hasLazy = (page) => page.evaluate(async (n) => (await (await caches.open(n)).keys()).some((r) => r.url.includes('/lazy-')), config.cacheName);
+    await run('17. CSS だけ取れないなら入口を保存しない', async ({ check, missing, install, clear, forgetHttpCache }) => {
+      await install();
+      await forgetHttpCache();
+      server.set({ missingHits: Infinity, missingMatch: '.css' });
+      await clear();
+      check((await missing()) === null, await missing());
+    });
+    await run('18. 後読みのファイルが欠けたら取り直す', async ({ page, check, install, clear, forgetHttpCache }) => {
+      await install();
+      await forgetHttpCache();
+      server.set({ missingHits: 2, missingMatch: 'lazy-' });
+      await clear();
+      check(await hasLazy(page), '後読みのファイルがある');
+    });
+    await run('19. 入口が動くときも、欠けた後読みのファイルを補う', async ({ page, check, install, reinstallSw }) => {
+      await install();
+      await page.evaluate(async (n) => {
+        const c = await caches.open(n);
+        for (const r of await c.keys()) if (r.url.includes('/lazy-')) await c.delete(r);
+      }, config.cacheName);
+      check(!(await hasLazy(page)), '前提: 消えている');
+      await reinstallSw('lazy-1');
+      check(await hasLazy(page), '補われている');
+    });
+    // 先読みを諦めたあとの画面遷移で、ファイルの揃わない入口を保存すると、切り替わりが済んでも真っ白のまま戻れない
+    const recovers = async ({ page, check, stampIs, missing, offlineBoots }) => {
+      server.set({ dir: dir('v2'), entryDir: '', extraDir: '' });
+      await page.reload();
+      check(await stampIs('v2'), '切り替わりが済めば v2 で起動');
+      check(await until(async () => (await missing())?.length === 0), 'v2 の入口を保存し直す');
+      check(await until(() => hasLazy(page)), '後読みのファイルも揃う');
+      check(await offlineBoots('v2'), 'そのあとオフラインでも v2');
+    };
+    await run('20. 先読みを諦めたまま、切り替わりの途中で開き直しても、済めば戻る', async (t) => {
+      await t.install();
+      await t.forgetHttpCache();
+      server.set({ ...midway, extraDir: '' });
+      await t.clear();
+      await t.page.reload();
+      t.check(((await t.missing()) ?? []).length === 0, '揃わない入口を保存しない');
+      await recovers(t);
+    });
+    await run('21. 入口だけが先に新しくなった場合も、済めば戻る', async (t) => {
+      await t.install();
+      await t.forgetHttpCache();
+      server.set({ entryDir: dir('v2') });
+      await t.clear();
+      await t.page.reload();
+      t.check(((await t.missing()) ?? []).length === 0, '揃わない入口を保存しない');
+      await recovers(t);
+    });
+    await run('22. SW の入れ直しで補えなかった壊れたキャッシュも、次に開いたときに直る', async (t) => {
+      await t.install();
+      await t.forgetHttpCache();
+      await breakCache(t.page);
+      server.set({ ...midway, extraDir: '' });
+      await t.reinstallSw('heal-3');
+      await recovers(t);
+    });
+    await run('23. 壊れたキャッシュは、前の版のファイルが取れる間は、開くだけで補う', async ({ page, check, stampIs, missing, offlineBoots, install }) => {
+      await install();
+      await breakCache(page);
+      server.set({ dir: dir('v2'), extraDir: dir('v1') });
+      await page.reload();
+      check(await stampIs('v1'), '版は勝手に変えない');
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v1'), 'オフラインで v1');
+    });
+    await run('24. 起動に要らないファイルが遅くても、入口は先に保存する', async ({ page, check, missing, offlineBoots, install }) => {
+      await install();
+      server.set({ dir: dir('v2'), slowMatch: 'build.txt' });
+      await page.evaluate(() => void window.fixture.updater.clearCaches());
+      await sleep(2500);
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v2'), 'オフラインで v2');
+    });
+    await run('25. オフラインの「キャッシュを削除」は待たずに終わる', async ({ page, check, install }) => {
+      await install();
+      await page.context().setOffline(true);
+      const ms = await page.evaluate(async () => {
+        const from = Date.now();
+        await window.fixture.updater.clearCaches();
+        return Date.now() - from;
+      });
+      check(ms < 900, ms);
+    });
+    await run('26. 先読みの途中でもう一度「キャッシュを削除」しても、保存し直す', async ({ check, missing, offlineBoots, install, clear }) => {
+      await install();
+      server.set({ dir: dir('v2'), slowMatch: 'build.txt' });
+      const first = clear().catch(() => {});
+      await sleep(1500);
+      server.set({ slowMatch: '' });
+      await clear();
+      check((await missing())?.length === 0, await missing());
+      check(await offlineBoots('v2'), 'オフラインで v2');
+      await first;
+    });
+    await run('27. 先読みの通信が 1 本返ってこなくても、開き直すうちに保存し直す', async ({ page, check, missing, offlineBoots, install }) => {
+      await install();
+      server.set({ hangOnce: 'cache-manifest.json' });
+      await page.evaluate(() => void window.fixture.updater.clearCaches());
+      await sleep(500);
+      check(
+        await until(async () => {
+          await page.reload();
+          await sleep(1500);
+          return (await missing())?.length === 0;
+        }, 22000),
+        '入口を保存し直す',
+      );
+      check(await offlineBoots('v1'), 'オフラインで v1');
+    });
+    await run('28. 直す途中でハッシュの無いファイルが取れなくても、前の版のものを残さない', async ({ page, check, stampIs, install, forgetHttpCache }) => {
+      await install();
+      await forgetHttpCache();
+      await breakCache(page);
+      server.set({ dir: dir('v2'), missingHits: Infinity, missingMatch: 'build.txt' });
+      await page.reload();
+      check(await stampIs('v2'), 'v2 で起動');
+      await sleep(6000);
+      server.set({ missingHits: 0 });
+      const text = await page.evaluate(async (u) => (await fetch(u)).text(), `${server.origin}${base}icons/build.txt`);
+      check(text === 'v2', text);
+    });
+    await run('29. 取り直しを待つ間にページがキャッシュを消しても、保存し直す', async ({ page, check, missing, offlineBoots, install }) => {
+      await install();
+      server.set({ ...midway, entryHits: 2 });
+      await page.evaluate(() => void window.fixture.updater.clearCaches());
+      await sleep(500);
+      await page.evaluate((n) => caches.delete(n), config.cacheName);
+      check(await until(async () => (await missing())?.length === 0), '入口を保存し直す');
+      check(await offlineBoots('v2'), 'オフラインで v2');
+    });
+  } finally {
+    await browser.close();
+  }
+}
+
+// 組み合わせごとに配信サーバーとブラウザを分け、並べて流す
+const jobs = [];
+for (const browserName of (process.env.E2E_BROWSERS ?? 'chromium,webkit').split(',')) {
   for (const name of Object.keys(configs)) {
     for (const mode of ['pages', 'plain']) {
-      const before = failures.length;
-      await scenario(browserName, name, mode);
-      console.log(`${failures.length === before ? 'ok  ' : 'FAIL'} ${browserName}/${name}/${mode}`);
+      for (const flow of [scenario, deployRace]) jobs.push({ flow, browserName, name, mode });
     }
   }
 }
-await server.close();
+const worker = async () => {
+  for (let job = jobs.shift(); job; job = jobs.shift()) {
+    const { flow, browserName, name, mode } = job;
+    const label = `${browserName}/${name}/${mode}`;
+    const server = await startServer();
+    await flow(server, browserName, name, mode);
+    await server.close();
+    console.log(`${failures.some((f) => f.startsWith(`${flow.name} ${label}:`)) ? 'FAIL' : 'ok  '} ${flow.name} ${label}`);
+  }
+};
+await Promise.all(Array.from({ length: Number(process.env.E2E_CONCURRENCY ?? 8) }, worker));
 
 console.log(`\n${passed} 件成功、${failures.length} 件失敗`);
 for (const f of failures) console.log(`  - ${f}`);

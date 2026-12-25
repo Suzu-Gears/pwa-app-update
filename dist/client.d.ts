@@ -98,6 +98,4 @@ export interface AppUpdater {
 }
 /** ホーム画面から起動しているか。`?pwa` を付けると通常のタブでも PWA 扱いにできる (動作確認用) */
 export declare const isPwaMode: () => boolean;
-/** index.html が読み込む assetsDir 以下のファイルを、マニフェストのパス形式で返す */
-export declare function listReferencedAssetPaths(html: string, base: string, assetsDir?: string): string[];
 export declare function createAppUpdater(options: AppUpdaterOptions): AppUpdater;

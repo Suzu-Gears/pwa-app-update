@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { listReferencedAssetPaths } from '../src/client.js';
 import {
   type AppUpdateConfig,
   formatBuildStamp,
@@ -7,6 +6,7 @@ import {
   isKeepAssetPath,
   isPassthroughPath,
   isShellPath,
+  listReferencedAssetPaths,
   nextStage,
   normalizeCacheManifest,
   parseRecentAttempt,

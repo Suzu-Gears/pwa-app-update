@@ -29,6 +29,7 @@ import {
   isHashedPath,
   isKeepAssetPath,
   isShellPath,
+  listReferencedAssetPaths,
   nextStage,
   normalizeCacheManifest,
   parseRecentAttempt,
@@ -129,25 +130,6 @@ export const isPwaMode = (): boolean =>
   window.matchMedia('(display-mode: standalone)').matches ||
   (navigator as { standalone?: boolean }).standalone === true ||
   new URLSearchParams(window.location.search).has('pwa');
-
-/** index.html が読み込む assetsDir 以下のファイルを、マニフェストのパス形式で返す */
-export function listReferencedAssetPaths(html: string, base: string, assetsDir = 'assets'): string[] {
-  const origin = 'https://app.invalid';
-  const baseUrl = new URL(base, origin);
-  const assetsPrefix = `${baseUrl.pathname}${assetsDir}/`;
-  const paths: string[] = [];
-  for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
-    try {
-      const url = new URL(match[1], baseUrl);
-      if (url.origin === origin && url.pathname.startsWith(assetsPrefix)) {
-        paths.push(url.pathname.slice(baseUrl.pathname.length));
-      }
-    } catch {
-      // URL として読めない属性は無視する
-    }
-  }
-  return paths;
-}
 
 const normalizeBase = (base: string | undefined): string => {
   if (!base) return '/';
