@@ -154,3 +154,18 @@ WebKit は `PLAYWRIGHT_BROWSERS_PATH` (既定 `/Volumes/Dev/.cache/ms-playwright
 ### リリース
 
 `npm run build` で `dist/` を作り直してコミットし、`vX.Y.Z` のタグを付けます。各アプリはタグを指定して読み込みます。
+
+### 各アプリの版をまとめて上げる
+
+タグを push したあと、4 つのアプリの番号を 1 つのコマンドで上げます。対象は `scripts/rollout/apps.mjs` にあり、どれもこのリポジトリの隣に置いてある前提です。
+
+```bash
+npm run rollout -- v0.1.3          # 準備: 確かめて、手元にコミットを作る (配信はされない)
+npm run rollout -- v0.1.3 --push   # 準備できたコミットを push する
+```
+
+- 準備では、アプリごとに GitHub の最新の作業ブランチを一時フォルダに取り出し、`package.json` と `package-lock.json` の 4 行だけを書き換えます。`npm ci` とアプリのテスト・ビルドが通ったら、ブランチ `rollout/pwa-app-update-<タグ>` にコミットを置きます。アプリの普段のフォルダには触りません。
+- 失敗したアプリはコミットせず (前回の準備があれば、それも消します)、出力の置き場所を一覧に出します。ほかのアプリはそのまま進みます。
+- push は、準備のあとに作業ブランチが進んでいたら止まります。もう一度準備してください。
+- `--only tsuzuki,MediaKeyLogger` で対象を絞れます。
+- 本番ブランチへの反映と、tsuzuki の再起動は含みません。
