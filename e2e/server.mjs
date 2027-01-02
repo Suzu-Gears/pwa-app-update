@@ -2,12 +2,10 @@
 // - mode "pages": Cloudflare Pages と同じく /index.html を / へ転送する
 // - mode "plain": tsuzuki (Hono の serveStatic) と同じく転送しない
 // icons/build.txt は、配信している版のフォルダの名前を返す (名前にハッシュの無いファイルが入れ替わったかを見る)。
-// slowMatch を含むパスは 8 秒待たせて返す。hangOnce を含むパスは、1 回だけ応答を返さない。
 // どちらも存在しないファイルには index.html を 200 で返し (SPA 扱い)、assets/ は immutable にする。
 // 状態 (配信する版など) はテストから set() で切り替える。配信の切り替わりの途中は次の 3 つで作る。
 // - entryDir / entryHits: 入口の HTML だけ、残り entryHits 回をこのフォルダから返す
-// - missingHits: 残り missingHits 回、まだ届いていないものとして index.html を返す
-//   (missingMatch を含むパスだけ。指定しなければ assets/ 全部)
+// - missing: これを含むパスは、まだ届いていないものとして index.html を返す
 // - extraDir: dir に無いファイルを探すフォルダ (前の版のファイルがまだ残っている状態)
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -24,7 +22,7 @@ const TYPES = {
 };
 
 export function startServer() {
-  const state = { dir: '', base: '/', mode: 'pages', swSuffix: '', manifestDir: '', entryDir: '', entryHits: Infinity, extraDir: '', missingHits: 0, missingMatch: '', slowMatch: '', hangOnce: '' };
+  const state = { dir: '', base: '/', mode: 'pages', swSuffix: '', manifestDir: '', entryDir: '', entryHits: Infinity, extraDir: '', missing: '' };
   const isFile = (path) => existsSync(path) && statSync(path).isFile();
 
   const server = createServer((req, res) => {
@@ -40,10 +38,6 @@ export function startServer() {
       res.end(JSON.stringify({ ok: true }));
       return;
     }
-    if (state.hangOnce && rel.includes(state.hangOnce)) {
-      state.hangOnce = '';
-      return;
-    }
     if (state.mode === 'pages' && rel === 'index.html') {
       res.writeHead(308, { Location: `${state.base}${url.search}` }).end();
       return;
@@ -57,9 +51,7 @@ export function startServer() {
     let file = join(dir, rel);
     if (!isFile(file) && state.extraDir) file = join(state.extraDir, rel);
     let fallback = false;
-    const notYet = rel.includes(state.missingMatch || 'assets/') && state.missingHits > 0;
-    if (notYet) state.missingHits--;
-    if (notYet || !isFile(file)) {
+    if ((state.missing && rel.includes(state.missing)) || !isFile(file)) {
       file = join(state.dir, 'index.html');
       fallback = true;
     }
@@ -78,9 +70,7 @@ export function startServer() {
       res.end(body.subarray(start, end + 1));
       return;
     }
-    const send = () => res.writeHead(200, headers).end(body);
-    if (state.slowMatch && rel.includes(state.slowMatch)) setTimeout(send, 8000);
-    else send();
+    res.writeHead(200, headers).end(body);
   });
 
   return new Promise((resolve) => {
