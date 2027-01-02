@@ -81,10 +81,11 @@ export interface AppUpdater {
     /** 最新ビルドへ切り替える (PWA の「更新を適用」) */
     apply(): Promise<ApplyUpdateResult>;
     /**
-     * このアプリのキャッシュを消す (「キャッシュを削除」)。SW を使う場面では、SW は登録したまま、
-     * 入口とアプリシェルをその場で保存し直す。SW を使わない場面では、残っている SW を解除する (設定による)
+     * このアプリのキャッシュを消す (「キャッシュを削除」)。消せたら真。通信できないときは何も消さずに偽を返す。
+     * SW を使う場面では、SW は登録したまま、入口とアプリシェルを先に取り直してから入れ替える。
+     * SW を使わない場面では、残っている SW を解除する (設定による)
      */
-    clearCaches(): Promise<void>;
+    clearCaches(): Promise<boolean>;
     /** SW かこのアプリのキャッシュが残っているか (通常のタブで「キャッシュを削除」を出すか決める) */
     hasServiceWorkerOrCaches(): Promise<boolean>;
     getState(): UpdateState;

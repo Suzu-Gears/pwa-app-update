@@ -78,13 +78,13 @@
     return null;
   };
   var PRECACHE_RETRY_DELAYS_MS = [1e3, 3e3];
-  var fetchEntry = async () => {
-    const response = await fetch(scopeUrl("index.html"), { cache: "no-store" });
+  var fetchEntry = async (signal) => {
+    const response = await fetch(scopeUrl("index.html"), { cache: "no-store", signal });
     return response.status === 200 && isHtmlResponse(response) ? stripRedirect(response) : null;
   };
-  var fetchShellPaths = async () => {
+  var fetchShellPaths = async (signal) => {
     try {
-      const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: "no-store" });
+      const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: "no-store", signal });
       const manifest = res.ok ? normalizeCacheManifest(await res.json()) : null;
       return manifest && manifest.files.map((f) => f.path).filter((path) => isShellPath(path, config));
     } catch {
@@ -143,7 +143,6 @@
       const complete = await precacheOnce(cache, i === PRECACHE_RETRY_DELAYS_MS.length).catch(() => false);
       if (complete || !navigator.onLine) break;
     }
-    return await (await caches.open(CACHE_NAME)).match(scope()) !== void 0;
   };
   var FILL_SHARE_LIMIT_MS = 15e3;
   var filling = null;
@@ -155,6 +154,21 @@
       if (filling === run) filling = null;
     });
     return run;
+  };
+  var REDOWNLOAD_LIMIT_MS = 45e3;
+  var downloadAppShell = async (signal) => {
+    const [entry, shellPaths] = await Promise.all([fetchEntry(signal), fetchShellPaths(signal)]);
+    if (!entry || !shellPaths) throw new Error("index.html \u304B cache-manifest.json \u304C\u53D6\u308C\u306A\u3044");
+    if (!(await referencedBy(entry)).every((path) => shellPaths.includes(path))) throw new Error("\u914D\u4FE1\u306E\u5207\u308A\u66FF\u308F\u308A\u306E\u9014\u4E2D");
+    const files = await Promise.all(
+      shellPaths.map(async (path) => {
+        const response = await fetch(scopeUrl(path), { cache: "reload", signal });
+        if (response.status !== 200 || isHtmlResponse(response)) throw new Error(path);
+        const { status, statusText, headers } = response;
+        return [path, new Response(await response.blob(), { status, statusText, headers })];
+      })
+    );
+    return [...files, ["index.html", entry.clone()], ["", entry]];
   };
   var putInCache = async (cache, key, response) => {
     try {
@@ -222,12 +236,17 @@
     event.waitUntil(
       (async () => {
         let ok = false;
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), REDOWNLOAD_LIMIT_MS);
         try {
+          const files = await downloadAppShell(abort.signal);
           await caches.delete(CACHE_NAME);
-          filling = null;
-          ok = await fillAppShell();
+          const cache = await caches.open(CACHE_NAME);
+          for (const [path, response] of files) await cache.put(scopeUrl(path), response);
+          ok = true;
         } catch {
         }
+        clearTimeout(timer);
         port?.postMessage({ type: "done", ok });
       })()
     );

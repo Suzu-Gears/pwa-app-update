@@ -17,6 +17,7 @@ export declare const messages: {
     readonly applyStuck: "更新を反映できませんでした。「キャッシュを削除」を試してください。";
     readonly clearingCache: "キャッシュを削除しています…";
     readonly cacheCleared: "キャッシュを削除しました。";
+    readonly cacheClearFailed: "通信できないため削除できません。";
     /** 「最新のバージョン」欄: 確認中 / 取得できなかった */
     readonly latestChecking: "確認しています…";
     readonly latestUnknown: "確認できませんでした";

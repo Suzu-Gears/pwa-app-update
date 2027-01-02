@@ -18,6 +18,7 @@ export const messages = {
   applyStuck: '更新を反映できませんでした。「キャッシュを削除」を試してください。',
   clearingCache: 'キャッシュを削除しています…',
   cacheCleared: 'キャッシュを削除しました。',
+  cacheClearFailed: '通信できないため削除できません。',
 
   /** 「最新のバージョン」欄: 確認中 / 取得できなかった */
   latestChecking: '確認しています…',

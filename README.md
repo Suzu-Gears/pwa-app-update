@@ -92,7 +92,7 @@ appUpdater.start(); // 起動時に 1 回
 |---|---|
 | `check({ showResult })` | 更新があるかを調べる (適用はしない) |
 | `apply()` | 「更新を適用」。`'reloading' \| 'failed' \| 'skipped'` を返す |
-| `clearCaches()` | 「キャッシュを削除」。SW を登録する場面では、SW は解除せず、消したあとに入口とアプリシェルを保存し直す (オフラインで起動できるように)。SW を登録しない場面 (通常のタブ) では、残っている SW を解除する |
+| `clearCaches()` | 「キャッシュを削除」。消せたら `true` を返す。通信できないときは何も消さずに `false` を返す。SW を登録する場面では、SW は解除せず、入口とアプリシェルを先に取り直してから入れ替える (オフラインで起動できるように)。SW を登録しない場面 (通常のタブ) では、残っている SW を解除する |
 | `hasServiceWorkerOrCaches()` | 通常のタブで「キャッシュを削除」を出すかを決める |
 | `getState()` / `subscribe()` | 状態 (`latest`・`available`・`note` など) |
 | `runningVersionLabel` | 「1.0.0 (2026/09/26 18:02 ビルド)」 |
@@ -148,6 +148,7 @@ npm run test:e2e   # 実際のブラウザでの確認 (Chrome と Playwright �
 7. 取得に失敗したら今の版のままになること
 8. 「キャッシュを削除」のあと、アプリを閉じてもオフラインで起動できること
 9. 配信の切り替わりの途中に先読みしても、オフラインで起動できること
+10. 「キャッシュを削除」の途中でファイルが取れなくなったら、何も消さないこと
 
 WebKit は `PLAYWRIGHT_BROWSERS_PATH` (既定 `/Volumes/Dev/.cache/ms-playwright`) から読みます。
 
@@ -157,7 +158,7 @@ WebKit は `PLAYWRIGHT_BROWSERS_PATH` (既定 `/Volumes/Dev/.cache/ms-playwright
 
 ### 各アプリの版をまとめて上げる
 
-タグを push したあと、4 つのアプリの番号を 1 つのコマンドで上げます。対象は `scripts/rollout/apps.mjs` にあり、どれもこのリポジトリの隣に置いてある前提です。
+タグを push したあと、5 つのアプリの番号を 1 つのコマンドで上げます。対象は `scripts/rollout/apps.mjs` にあり、どれもこのリポジトリの隣に置いてある前提です。
 
 ```bash
 npm run rollout -- v0.1.3          # 準備: 確かめて、手元にコミットを作る (配信はされない)

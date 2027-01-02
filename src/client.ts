@@ -109,10 +109,11 @@ export interface AppUpdater {
   /** 最新ビルドへ切り替える (PWA の「更新を適用」) */
   apply(): Promise<ApplyUpdateResult>;
   /**
-   * このアプリのキャッシュを消す (「キャッシュを削除」)。SW を使う場面では、SW は登録したまま、
-   * 入口とアプリシェルをその場で保存し直す。SW を使わない場面では、残っている SW を解除する (設定による)
+   * このアプリのキャッシュを消す (「キャッシュを削除」)。消せたら真。通信できないときは何も消さずに偽を返す。
+   * SW を使う場面では、SW は登録したまま、入口とアプリシェルを先に取り直してから入れ替える。
+   * SW を使わない場面では、残っている SW を解除する (設定による)
    */
-  clearCaches(): Promise<void>;
+  clearCaches(): Promise<boolean>;
   /** SW かこのアプリのキャッシュが残っているか (通常のタブで「キャッシュを削除」を出すか決める) */
   hasServiceWorkerOrCaches(): Promise<boolean>;
   getState(): UpdateState;
@@ -278,44 +279,55 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdater {
   };
 
   /**
-   * 制御している SW に「キャッシュを削除」を頼む。SW が受け付けたら真 (消し終わる、または待ち切れるまで待つ)。
-   * SW が無い・古い版で返事が無いなら偽 (何もしていない)
+   * 制御している SW に「キャッシュを削除」を頼み、消せたかを返す。
+   * SW が無い・古い版で返事が無いなら null (何もしていない)
    */
-  const clearViaWorker = (): Promise<boolean> => {
+  const clearViaWorker = (): Promise<boolean | null> => {
     const worker = 'serviceWorker' in navigator ? navigator.serviceWorker.controller : null;
-    if (!worker) return Promise.resolve(false);
+    if (!worker) return Promise.resolve(null);
     return new Promise((resolve) => {
       const channel = new MessageChannel();
-      let accepted = false;
-      let timer = setTimeout(() => finish(), CLEAR_ACCEPT_TIMEOUT_MS);
-      const finish = () => {
+      const finish = (cleared: boolean | null) => {
         clearTimeout(timer);
         channel.port1.close();
-        resolve(accepted);
+        resolve(cleared);
       };
-      channel.port1.onmessage = (event: MessageEvent<{ type?: unknown }>) => {
+      let timer = setTimeout(() => finish(null), CLEAR_ACCEPT_TIMEOUT_MS);
+      channel.port1.onmessage = (event: MessageEvent<{ type?: unknown; ok?: unknown }>) => {
         if (event.data?.type === 'accepted') {
-          accepted = true;
           clearTimeout(timer);
-          timer = setTimeout(() => finish(), CLEAR_DONE_TIMEOUT_MS);
+          timer = setTimeout(() => finish(false), CLEAR_DONE_TIMEOUT_MS);
         } else if (event.data?.type === 'done') {
-          finish();
+          finish(event.data.ok === true);
         }
       };
       try {
         worker.postMessage({ type: CLEAR_CACHES_MESSAGE }, [channel.port2]);
       } catch {
-        finish();
+        finish(null);
       }
     });
   };
 
-  const clearCaches = async () => {
+  const clearCaches = async (): Promise<boolean> => {
+    // つながらないときに消すと、次から開けなくなる
+    const info = await fetchServerVersionInfo();
+    if (!info) return false;
     // SW を使う場面では登録を解除しない。解除してすぐ登録し直しても、Chrome は解除しかけの登録を
     // 戻すだけで何も変わらず、iOS の Safari は削除予定が取り消されないまま、アプリを閉じた時点で
     // 登録が消える (次のオフライン起動で開けない)。解除するのは、SW を使わない場面 (通常のタブ) で
     // 過去の PWA の残骸を掃除するときだけ
     if (!shouldRegister && resetUnregisters) await unregisterSw();
+    if (!shouldRegister || options.dev) {
+      if ('caches' in window) await caches.delete(options.cacheName).catch(() => false);
+    } else {
+      // 登録がまだ無ければ (初回の起動直後など) 登録する
+      registerSw();
+      // このアプリのキャッシュは、制御している SW に入れ替えてもらう (ページ側で消すと、WebKit では動いている
+      // SW から消したことが見えない)。SW に制御されていない・SW が古い版のときは、ページ側で入れ替える
+      const cleared = (await clearViaWorker()) ?? (await swapAppShell(info.version, { clear: true }));
+      if (!cleared) return false;
+    }
     if ('caches' in window) {
       try {
         await Promise.all((await otherCacheNames()).map((name) => caches.delete(name)));
@@ -323,27 +335,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdater {
         // 消せなくても続ける
       }
     }
-    if (!shouldRegister || options.dev) {
-      if ('caches' in window) await caches.delete(options.cacheName).catch(() => false);
-      return;
-    }
-    // 登録がまだ無ければ (初回の起動直後など) 登録する
-    registerSw();
-    // このアプリのキャッシュは、制御している SW に消して入口とアプリシェルを先読みし直してもらう
-    // (ページ側で消すと、WebKit では動いている SW から消したことが見えない)
-    if (await clearViaWorker()) return;
-    // SW に制御されていない・SW が古い版のときはページ側で消し、入口とアプリシェルを保存し直す
-    // (消したままだと次のオフライン起動で入口が無く開けない。サーバー上の版で揃える)
-    if ('caches' in window) {
-      try {
-        const cache = await caches.open(options.cacheName);
-        await Promise.all((await cache.keys()).map((r) => cache.delete(r)));
-      } catch {
-        // 消せなくても続ける
-      }
-    }
-    const info = await fetchServerVersionInfo();
-    if (info) await swapAppShell(info.version);
+    return true;
   };
 
   const hasServiceWorkerOrCaches = async (): Promise<boolean> => {
@@ -363,8 +355,9 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdater {
    * 3. ファイル → index.html の順で保存する (起動の入口は最後)
    * 4. 新しいマニフェストに無い古いシェルと、クエリ付きのエントリを消す
    * 途中で失敗したら何も変えずに false を返す (古いバージョンのまま動き続ける)。
+   * clear なら、保存済みのファイルも使わずに全部取り直し、残すファイル (keepAssets) も消す (「キャッシュを削除」)。
    */
-  const swapAppShell = async (version: string): Promise<boolean> => {
+  const swapAppShell = async (version: string, { clear = false } = {}): Promise<boolean> => {
     if (!('caches' in window)) return false;
     let cache: Cache | null = null;
     try {
@@ -374,7 +367,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdater {
       cache = await caches.open(options.cacheName);
       const cachedPaths = new Set((await cache.keys()).map((r) => toPath(r.url)));
       const shellPaths = manifest.files.map((f) => f.path).filter((p) => isShellPath(p, options));
-      const pathsToFetch = shellPaths.filter((p) => !isHashedPath(p, options) || !cachedPaths.has(p));
+      const pathsToFetch = shellPaths.filter((p) => clear || !isHashedPath(p, options) || !cachedPaths.has(p));
 
       const entry = await fetchFresh('', version);
       const shellSet = new Set(shellPaths);
@@ -405,7 +398,7 @@ export function createAppUpdater(options: AppUpdaterOptions): AppUpdater {
             if (path === null) return true;
             const { search, searchParams } = new URL(r.url);
             if (searchParams.has(UPDATE_QUERY_PARAM)) return true;
-            if (isKeepAssetPath(path, options)) return false;
+            if (!clear && isKeepAssetPath(path, options)) return false;
             // クエリ付きの入口 ("/?pwa" など。旧 SW が別キーで保存した) は古い版のまま残るので消す
             return !keep.has(path) || search !== '';
           })

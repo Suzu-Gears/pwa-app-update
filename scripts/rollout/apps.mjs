@@ -13,7 +13,14 @@ export const apps = [
   },
   {
     name: 'イベント周回ソルバー',
-    dir: 'bluaka_event_solver2',
+    dir: 'bluaka_event_solver',
+    branch: 'develop',
+    checks: ['npm test', 'npm run build'],
+    subject: (tag) => `pwa-app-update を ${tag} に上げる`,
+  },
+  {
+    name: '神名文字カウンター',
+    dir: 'bluaka-shinmei',
     branch: 'develop',
     checks: ['npm test', 'npm run build'],
     subject: (tag) => `pwa-app-update を ${tag} に上げる`,

@@ -318,9 +318,22 @@ async function deployRace(server, browserName, name, mode) {
       });
     };
     const clear = () => page.evaluate(() => window.fixture.updater.clearCaches());
+    /** キャッシュが空の状態から先読みさせる */
+    const refill = async (suffix) => {
+      await page.evaluate((n) => caches.delete(n), config.cacheName);
+      await reinstallSw(suffix);
+    };
+    /** refill と同じ。終わるのは待たない */
+    const startRefill = async (suffix) => {
+      server.set({ swSuffix: suffix });
+      await page.evaluate(async (n) => {
+        await caches.delete(n);
+        void (await navigator.serviceWorker.ready).update();
+      }, config.cacheName);
+    };
     try {
       server.set(settled);
-      await body({ page, check, stampIs, missing, offlineBoots, install, reinstallSw, clear, forgetHttpCache, plainFileVersion });
+      await body({ page, check, stampIs, missing, offlineBoots, install, reinstallSw, clear, refill, startRefill, forgetHttpCache, plainFileVersion });
     } catch (error) {
       failures.push(`${label}: ${what}: 例外 ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`);
     } finally {
@@ -344,18 +357,19 @@ async function deployRace(server, browserName, name, mode) {
       check((await missing())?.length === 0, await missing());
       check(await offlineBoots('v1'), 'オフラインで v1');
     });
-    await run('12. 「キャッシュを削除」が切り替わりと重なっても起動できる', async ({ check, missing, offlineBoots, install, clear }) => {
+    await run('12. 「キャッシュを削除」が切り替わりと重なったら何も消さず、済んでから押せば入れ替わる', async ({ check, offlineBoots, install, clear }) => {
       await install();
       server.set({ ...midway, entryHits: 1 });
-      await clear();
-      check((await missing())?.length === 0, await missing());
+      check((await clear()) === false, '偽を返す');
+      check(await offlineBoots('v1'), 'オフラインで v1');
+      check((await clear()) === true, '真を返す');
       check(await offlineBoots('v2'), 'オフラインで v2');
     });
-    await run('13. 入口のファイルがもう取れないなら、入口を保存しない', async ({ page, check, stampIs, missing, offlineBoots, install, clear, forgetHttpCache }) => {
+    await run('13. 入口のファイルがもう取れないなら、入口を保存しない', async ({ page, check, stampIs, missing, offlineBoots, install, refill, forgetHttpCache }) => {
       await install();
       await forgetHttpCache();
       server.set({ ...midway, extraDir: '' });
-      await clear();
+      await refill('refill-13');
       check((await missing()) === null, await missing());
       server.set({ entryDir: '' });
       await page.reload();
@@ -386,26 +400,26 @@ async function deployRace(server, browserName, name, mode) {
       check((await missing())?.length === 0, await missing());
       check(await offlineBoots('v2'), 'オフラインで v2');
     });
-    await run('16. JS の代わりに index.html が返ってきても、あとで取り直す', async ({ check, missing, offlineBoots, install, clear }) => {
+    await run('16. JS の代わりに index.html が返ってきても、あとで取り直す', async ({ check, missing, offlineBoots, install, refill }) => {
       await install();
       server.set({ dir: dir('v2'), missingHits: 2 });
-      await clear();
+      await refill('refill-16');
       check((await missing())?.length === 0, await missing());
       check(await offlineBoots('v2'), 'オフラインで v2');
     });
     const hasLazy = (page) => page.evaluate(async (n) => (await (await caches.open(n)).keys()).some((r) => r.url.includes('/lazy-')), config.cacheName);
-    await run('17. CSS だけ取れないなら入口を保存しない', async ({ check, missing, install, clear, forgetHttpCache }) => {
+    await run('17. CSS だけ取れないなら入口を保存しない', async ({ check, missing, install, refill, forgetHttpCache }) => {
       await install();
       await forgetHttpCache();
       server.set({ missingHits: Infinity, missingMatch: '.css' });
-      await clear();
+      await refill('refill-17');
       check((await missing()) === null, await missing());
     });
-    await run('18. 後読みのファイルが欠けたら取り直す', async ({ page, check, install, clear, forgetHttpCache }) => {
+    await run('18. 後読みのファイルが欠けたら取り直す', async ({ page, check, install, refill, forgetHttpCache }) => {
       await install();
       await forgetHttpCache();
       server.set({ missingHits: 2, missingMatch: 'lazy-' });
-      await clear();
+      await refill('refill-18');
       check(await hasLazy(page), '後読みのファイルがある');
     });
     await run('19. 入口が動くときも、欠けた後読みのファイルを補う', async ({ page, check, install, reinstallSw }) => {
@@ -431,7 +445,7 @@ async function deployRace(server, browserName, name, mode) {
       await t.install();
       await t.forgetHttpCache();
       server.set({ ...midway, extraDir: '' });
-      await t.clear();
+      await t.refill('refill-20');
       await t.page.reload();
       t.check(((await t.missing()) ?? []).length === 0, '揃わない入口を保存しない');
       await recovers(t);
@@ -440,7 +454,7 @@ async function deployRace(server, browserName, name, mode) {
       await t.install();
       await t.forgetHttpCache();
       server.set({ entryDir: dir('v2') });
-      await t.clear();
+      await t.refill('refill-21');
       await t.page.reload();
       t.check(((await t.missing()) ?? []).length === 0, '揃わない入口を保存しない');
       await recovers(t);
@@ -462,23 +476,20 @@ async function deployRace(server, browserName, name, mode) {
       check((await missing())?.length === 0, await missing());
       check(await offlineBoots('v1'), 'オフラインで v1');
     });
-    await run('24. 起動に要らないファイルが遅くても、入口は先に保存する', async ({ page, check, missing, offlineBoots, install }) => {
+    await run('24. 起動に要らないファイルが遅くても、入口は先に保存する', async ({ check, missing, offlineBoots, install, startRefill }) => {
       await install();
       server.set({ dir: dir('v2'), slowMatch: 'build.txt' });
-      await page.evaluate(() => void window.fixture.updater.clearCaches());
+      await startRefill('refill-24');
       await sleep(2500);
       check((await missing())?.length === 0, await missing());
       check(await offlineBoots('v2'), 'オフラインで v2');
     });
-    await run('25. オフラインの「キャッシュを削除」は待たずに終わる', async ({ page, check, install }) => {
+    await run('25. オフラインの「キャッシュを削除」は、待たずに失敗を返す', async ({ page, check, install, clear }) => {
       await install();
       await page.context().setOffline(true);
-      const ms = await page.evaluate(async () => {
-        const from = Date.now();
-        await window.fixture.updater.clearCaches();
-        return Date.now() - from;
-      });
-      check(ms < 900, ms);
+      const from = Date.now();
+      check((await clear()) === false, '偽を返す');
+      check(Date.now() - from < 900, Date.now() - from);
     });
     await run('26. 先読みの途中でもう一度「キャッシュを削除」しても、保存し直す', async ({ check, missing, offlineBoots, install, clear }) => {
       await install();
@@ -494,7 +505,7 @@ async function deployRace(server, browserName, name, mode) {
     await run('27. 先読みの通信が 1 本返ってこなくても、開き直すうちに保存し直す', async ({ page, check, missing, offlineBoots, install }) => {
       await install();
       server.set({ hangOnce: 'cache-manifest.json' });
-      await page.evaluate(() => void window.fixture.updater.clearCaches());
+      await page.evaluate((n) => caches.delete(n), config.cacheName);
       await sleep(500);
       check(
         await until(async () => {
@@ -518,15 +529,32 @@ async function deployRace(server, browserName, name, mode) {
       const text = await page.evaluate(async (u) => (await fetch(u)).text(), `${server.origin}${base}icons/build.txt`);
       check(text === 'v2', text);
     });
-    await run('29. 取り直しを待つ間にページがキャッシュを消しても、保存し直す', async ({ page, check, missing, offlineBoots, install }) => {
+    await run('29. 取り直しを待つ間にページがキャッシュを消しても、保存し直す', async ({ page, check, missing, offlineBoots, install, startRefill }) => {
       await install();
       server.set({ ...midway, entryHits: 2 });
-      await page.evaluate(() => void window.fixture.updater.clearCaches());
+      await startRefill('refill-29');
       await sleep(500);
       await page.evaluate((n) => caches.delete(n), config.cacheName);
       check(await until(async () => (await missing())?.length === 0), '入口を保存し直す');
       check(await offlineBoots('v2'), 'オフラインで v2');
     });
+    for (const controlled of [true, false]) {
+      await run(`30. 途中で取れなくなったら、「キャッシュを削除」は何も消さず失敗を返す (SW の制御: ${controlled})`, async ({ page, check, offlineBoots, install, clear, forgetHttpCache }) => {
+        await install();
+        await forgetHttpCache();
+        if (!controlled) await page.evaluate(() => Object.defineProperty(navigator.serviceWorker, 'controller', { value: null }));
+        const keys = () => page.evaluate(async (n) => (await (await caches.open(n)).keys()).map((r) => r.url).sort().join(), config.cacheName);
+        const before = await keys();
+        server.set({ dir: dir('v2'), missingHits: Infinity, missingMatch: 'lazy-' });
+        check((await clear()) === false, '偽を返す');
+        check((await keys()) === before, '何も変わっていない');
+        check(await offlineBoots('v1'), 'オフラインで v1');
+        if (!controlled) await page.evaluate(() => Object.defineProperty(navigator.serviceWorker, 'controller', { value: null }));
+        server.set({ missingHits: 0 });
+        check((await clear()) === true, '取れるようになれば真を返す');
+        check(await offlineBoots('v2'), 'オフラインで v2');
+      });
+    }
   } finally {
     await browser.close();
   }

@@ -80,15 +80,15 @@ const classify = (request: Request): Kind | null => {
 /** 先読みが揃わなかったとき (配信の切り替わりの途中など) に、待ってから取り直す間隔 */
 const PRECACHE_RETRY_DELAYS_MS = [1000, 3000];
 
-const fetchEntry = async (): Promise<Response | null> => {
-  const response = await fetch(scopeUrl('index.html'), { cache: 'no-store' });
+const fetchEntry = async (signal?: AbortSignal): Promise<Response | null> => {
+  const response = await fetch(scopeUrl('index.html'), { cache: 'no-store', signal });
   return response.status === 200 && isHtmlResponse(response) ? stripRedirect(response) : null;
 };
 
 /** マニフェストに載っているアプリシェル。マニフェストが無い・読めないなら null */
-const fetchShellPaths = async (): Promise<string[] | null> => {
+const fetchShellPaths = async (signal?: AbortSignal): Promise<string[] | null> => {
   try {
-    const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: 'no-store' });
+    const res = await fetch(scopeUrl(`cache-manifest.json?t=${Date.now()}`), { cache: 'no-store', signal });
     const manifest = res.ok ? normalizeCacheManifest(await res.json()) : null;
     return manifest && manifest.files.map((f) => f.path).filter((path) => isShellPath(path, config));
   } catch {
@@ -166,8 +166,8 @@ const precacheOnce = async (cache: Cache, isLast: boolean): Promise<boolean> => 
   return (await ensureShell(true)) && sameDeploy;
 };
 
-/** アプリの起動に必要なファイルを先読みする。入口が保存されていれば真 */
-const precacheAppShell = async (): Promise<boolean> => {
+/** アプリの起動に必要なファイルを先読みする */
+const precacheAppShell = async (): Promise<void> => {
   for (let i = 0; i <= PRECACHE_RETRY_DELAYS_MS.length; i++) {
     if (i > 0) await new Promise((resolve) => setTimeout(resolve, PRECACHE_RETRY_DELAYS_MS[i - 1]));
     // 待っている間にページの更新処理 (reset) がキャッシュを消すことがある。消えたキャッシュに書き続けないよう、毎回開き直す
@@ -176,22 +176,44 @@ const precacheAppShell = async (): Promise<boolean> => {
     const complete = await precacheOnce(cache, i === PRECACHE_RETRY_DELAYS_MS.length).catch(() => false);
     if (complete || !navigator.onLine) break;
   }
-  return (await (await caches.open(CACHE_NAME)).match(scope())) !== undefined;
 };
 
 /** 始まってからこれより長い先読みには相乗りしない (返ってこない通信が 1 本あると、いつまでも終わらない) */
 const FILL_SHARE_LIMIT_MS = 15000;
-let filling: Promise<boolean> | null = null;
+let filling: Promise<void> | null = null;
 let fillingSince = 0;
 
 /** アプリシェルを先読みする。走っている先読みがあれば相乗りする */
-const fillAppShell = (): Promise<boolean> => {
+const fillAppShell = (): Promise<void> => {
   if (filling && Date.now() - fillingSince < FILL_SHARE_LIMIT_MS) return filling;
   fillingSince = Date.now();
   const run = (filling = precacheAppShell().finally(() => {
     if (filling === run) filling = null;
   }));
   return run;
+};
+
+/** 「キャッシュを削除」の取り直しにかけてよい時間。ページが返事を待つ時間 (60 秒) より短くして、失敗と伝えたあとに消さないようにする */
+const REDOWNLOAD_LIMIT_MS = 45000;
+
+/**
+ * アプリの起動に必要なファイルを、HTTP キャッシュも使わずに全部取り直す。Cache Storage には触らない。
+ * 1 つでも取れないか、入口とマニフェストが別のデプロイのものなら例外にする
+ */
+const downloadAppShell = async (signal: AbortSignal): Promise<[path: string, response: Response][]> => {
+  const [entry, shellPaths] = await Promise.all([fetchEntry(signal), fetchShellPaths(signal)]);
+  if (!entry || !shellPaths) throw new Error('index.html か cache-manifest.json が取れない');
+  if (!(await referencedBy(entry)).every((path) => shellPaths.includes(path))) throw new Error('配信の切り替わりの途中');
+  const files = await Promise.all(
+    shellPaths.map(async (path): Promise<[string, Response]> => {
+      const response = await fetch(scopeUrl(path), { cache: 'reload', signal });
+      if (response.status !== 200 || isHtmlResponse(response)) throw new Error(path);
+      // 本文の途中で通信が切れることもあるので、最後まで受け取っておく
+      const { status, statusText, headers } = response;
+      return [path, new Response(await response.blob(), { status, statusText, headers })];
+    }),
+  );
+  return [...files, ['index.html', entry.clone()], ['', entry]];
 };
 
 const putInCache = async (cache: Cache, key: Request | string, response: Response) => {
@@ -278,7 +300,8 @@ self.addEventListener('activate', (event) => {
 
 // 「キャッシュを削除」(ページの clearCaches())。ページ側で消すと、WebKit では動いている SW が
 // 消す前の中身を見続ける (消したファイルを配信し続けて保存し直さない、作り直したキャッシュが見えない)。
-// SW 自身が消して先読みし直し、終わったら返事をする
+// SW 自身が消して、終わったら返事をする。途中で通信が切れても開けなくならないよう、先に全部取り直し、
+// 揃わなければ何も消さない
 self.addEventListener('message', (event) => {
   const data = event.data as { type?: unknown } | null;
   if (data?.type !== CLEAR_CACHES_MESSAGE) return;
@@ -287,15 +310,19 @@ self.addEventListener('message', (event) => {
   event.waitUntil(
     (async () => {
       let ok = false;
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), REDOWNLOAD_LIMIT_MS);
       try {
+        const files = await downloadAppShell(abort.signal);
         // 中身を 1 件ずつ消すと、WebKit ではそのあと同じ URL を保存しても見えないことがあるので、まるごと消して作り直す
         await caches.delete(CACHE_NAME);
-        // 走っている先読みは、消す前のキャッシュに書いていることがあるので、相乗りしない
-        filling = null;
-        ok = await fillAppShell();
+        const cache = await caches.open(CACHE_NAME);
+        for (const [path, response] of files) await cache.put(scopeUrl(path), response);
+        ok = true;
       } catch {
         // 失敗はページへ返す
       }
+      clearTimeout(timer);
       port?.postMessage({ type: 'done', ok });
     })(),
   );
